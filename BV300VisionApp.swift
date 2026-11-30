@@ -218,7 +218,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v4.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v5.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -370,7 +370,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         playImmediateTriggerFeedback()
         xCameraIdleFallbackTask?.cancel()
         xCameraIdleFallbackTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
             if !Task.isCancelled && self.bWaitingCameraIdle {
                 self.bWaitingCameraIdle = false
                 self.appendLog("Délai capteur écoulé -> lancement transfert BLE")
@@ -396,29 +396,28 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        let aCandidatePackets: [(String, Data)] = [
-            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02])),
-            ("MY_02_01_AI1", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x01])),
-            ("MY_02_01_RAW", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [])),
-            ("MY_02_02_IMG", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01])),
-            ("MY_01_02_THM", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x03])),
-            ("MY_01_0A_GET", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x01]))
+        // Aucune commande 02 01 08 01 (enregistrement vidéo/audio) n'est envoyée.
+        // Délai de 4,5s après MY_01_02_AI2 pour laisser au capteur le temps de capturer et transmettre le JPEG.
+        let aCandidateSteps: [(String, Data, UInt64)] = [
+            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 4_500_000_000),
+            ("MY_01_02_AI2_BLE", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02, 0x10, 0x01]), 4_000_000_000),
+            ("MY_01_0A_QUERY", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x01]), 2_500_000_000),
+            ("MY_02_02_PULL1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01, 0x10, 0x00]), 2_500_000_000),
+            ("MY_02_02_PULL0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x00, 0x10, 0x00]), 2_500_000_000)
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
-            for (iIndex, zPacket) in aCandidatePackets.enumerated() {
+            for zStep in aCandidateSteps {
                 if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
                     break
                 }
-                self.writeMoYoungPacket(zPacket.1, to: zTargetChar, label: zPacket.0)
-                if iIndex < aCandidatePackets.count - 1 {
-                    try? await Task.sleep(nanoseconds: 1_800_000_000)
-                }
+                self.writeMoYoungPacket(zStep.1, to: zTargetChar, label: zStep.0)
+                try? await Task.sleep(nanoseconds: zStep.2)
             }
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 14_000_000_000)
+            try? await Task.sleep(nanoseconds: 17_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -434,6 +433,31 @@ final class BV300VisionController: NSObject, ObservableObject {
             return true
         }
         return false
+    }
+
+    private func decodeMoYoungErrorIfPresent(_ zChunk: Data) -> String? {
+        guard zChunk.count > 10,
+              zChunk[0] == 0x4D,
+              zChunk[1] == 0x59,
+              zChunk[4] == 0xFF,
+              zChunk[5] == 0x00 else {
+            return nil
+        }
+        let zTextData = zChunk.dropFirst(10).filter { $0 != 0x00 }
+        return String(data: Data(zTextData), encoding: .utf8)
+    }
+
+    private func extractJpegPayloadFragment(from zChunk: Data, charUuid sCharUuid: String) -> Data {
+        if sCharUuid == "FE12", zChunk.count > 8, zChunk[0] == 0x4D, zChunk[1] == 0x59 {
+            let iDeclaredLen = Int(zChunk[2]) | (Int(zChunk[3]) << 8)
+            if iDeclaredLen > 0 && iDeclaredLen + 6 == zChunk.count {
+                return zChunk.dropFirst(6)
+            }
+            if iDeclaredLen > 2 && iDeclaredLen + 6 > zChunk.count {
+                return zChunk.dropFirst(6)
+            }
+        }
+        return zChunk
     }
 
     private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
@@ -455,21 +479,24 @@ final class BV300VisionController: NSObject, ObservableObject {
             }
             return
         }
-        if iResponseLogCount < 25 {
+        if let sErrorText = decodeMoYoungErrorIfPresent(zChunk) {
+            appendLog("Erreur protocole [\(sCharUuid)] : \(sErrorText)")
+        } else if iResponseLogCount < 25 {
             iResponseLogCount += 1
             let sSample = zChunk.prefix(28).map { String(format: "%02X", $0) }.joined(separator: " ")
             appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sSample)")
         }
+        let zPayloadChunk = extractJpegPayloadFragment(from: zChunk, charUuid: sCharUuid)
         let zSoiMarker = Data([0xFF, 0xD8])
         let zEoiMarker = Data([0xFF, 0xD9])
         if xBleImageBuffer.isEmpty {
-            if let zSoiRange = zChunk.range(of: zSoiMarker) {
-                xBleImageBuffer.append(zChunk.subdata(in: zSoiRange.lowerBound..<zChunk.endIndex))
+            if let zSoiRange = zPayloadChunk.range(of: zSoiMarker) {
+                xBleImageBuffer.append(zPayloadChunk.subdata(in: zSoiRange.lowerBound..<zPayloadChunk.endIndex))
                 appendLog("Début JPEG détecté sur [\(sCharUuid)]")
             }
             return
         } else {
-            xBleImageBuffer.append(zChunk)
+            xBleImageBuffer.append(zPayloadChunk)
         }
         if xBleImageBuffer.count > 1024, let zEoiRange = xBleImageBuffer.range(of: zEoiMarker, options: .backwards) {
             let zCompleteJpeg = xBleImageBuffer.subdata(in: 0..<zEoiRange.upperBound)
