@@ -194,7 +194,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
-    @Published var sButtonModeLabel: String = "Simple appui (Service 03 IA)"
+    @Published var sButtonModeLabel: String = "Simple appui (Déclencheur IA)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -376,7 +376,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if !Task.isCancelled && self.bWaitingCameraIdle {
                 self.bWaitingCameraIdle = false
-                self.appendLog("Délai capteur écoulé -> lancement requête Service 03")
+                self.appendLog("Délai capteur écoulé -> lancement déclencheur IA")
                 self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
             }
         }
@@ -401,21 +401,30 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        // Service 0x03 (transfert image IA confirmé par les trames 4D 59 ... 03 02)
-        // Aucun appel au service audio 0x02
-        let aService03Steps: [(String, Data, UInt64)] = [
-            ("MY_03_01_P1", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x01]), 1_400_000_000),
-            ("MY_03_01_EMPTY", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: []), 1_400_000_000),
-            ("MY_03_01_P2", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x02]), 1_400_000_000),
-            ("MY_03_01_P0", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x00]), 1_400_000_000),
-            ("MY_03_04_P1", buildMoYoungPacket(service: 0x03, cmd: 0x04, payload: [0x08, 0x01]), 1_300_000_000),
-            ("MY_03_05_P1", buildMoYoungPacket(service: 0x03, cmd: 0x05, payload: [0x08, 0x01]), 1_300_000_000),
-            ("MY_03_00_P1", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01]), 1_300_000_000),
-            ("MY_03_02_P1", buildMoYoungPacket(service: 0x03, cmd: 0x02, payload: [0x08, 0x01]), 1_300_000_000)
+        // 03 00 a été accepté (ACK FF 00) : test des modes Protobuf champ 2 (10 xx), valeurs 08 02..05,
+        // commandes suivantes du Service 03 (03 06..0A) et déclencheurs non testés du Service 01 (01 03, 01 06..08).
+        // Aucun appel au service audio 0x02.
+        let aTriggerSteps: [(String, Data, UInt64)] = [
+            ("MY_03_00_1_1", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x01]), 1_200_000_000),
+            ("MY_03_00_1_2", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x02]), 1_200_000_000),
+            ("MY_03_00_1_3", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x03]), 1_200_000_000),
+            ("MY_03_00_V2", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x02]), 1_200_000_000),
+            ("MY_03_00_V3", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x03]), 1_200_000_000),
+            ("MY_03_00_V4", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x04]), 1_200_000_000),
+            ("MY_03_00_V5", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x05]), 1_200_000_000),
+            ("MY_03_06_V1", buildMoYoungPacket(service: 0x03, cmd: 0x06, payload: [0x08, 0x01]), 1_100_000_000),
+            ("MY_03_07_V1", buildMoYoungPacket(service: 0x03, cmd: 0x07, payload: [0x08, 0x01]), 1_100_000_000),
+            ("MY_03_08_V1", buildMoYoungPacket(service: 0x03, cmd: 0x08, payload: [0x08, 0x01]), 1_100_000_000),
+            ("MY_03_09_V1", buildMoYoungPacket(service: 0x03, cmd: 0x09, payload: [0x08, 0x01]), 1_100_000_000),
+            ("MY_03_0A_V1", buildMoYoungPacket(service: 0x03, cmd: 0x0A, payload: [0x08, 0x01]), 1_100_000_000),
+            ("MY_01_03_V1", buildMoYoungPacket(service: 0x01, cmd: 0x03, payload: [0x08, 0x01]), 1_200_000_000),
+            ("MY_01_06_V1", buildMoYoungPacket(service: 0x01, cmd: 0x06, payload: [0x08, 0x01]), 1_200_000_000),
+            ("MY_01_07_V1", buildMoYoungPacket(service: 0x01, cmd: 0x07, payload: [0x08, 0x01]), 1_200_000_000),
+            ("MY_01_08_V1", buildMoYoungPacket(service: 0x01, cmd: 0x08, payload: [0x08, 0x01]), 1_200_000_000)
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
-            for zStep in aService03Steps {
+            for zStep in aTriggerSteps {
                 while self.bCameraCaptureInProgress && !Task.isCancelled && self.bReceivingBleImage {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
@@ -428,7 +437,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            try? await Task.sleep(nanoseconds: 22_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -528,12 +537,10 @@ final class BV300VisionController: NSObject, ObservableObject {
         let zPayload = zFrame.subdata(in: (iBase + 6)..<zFrame.endIndex)
         let sHex = zFrame.map { String(format: "%02X", $0) }.joined(separator: " ")
 
-        // Filtrer la télémétrie batterie répétitive (Service 01, Cmd 01)
         if bService == 0x01 && bCmd == 0x01 {
             return
         }
 
-        // Réception d'un paquet JPEG sur Service 0x03, Cmd 0x02
         if bService == 0x03 && bCmd == 0x02 {
             if !bReceivingBleImage {
                 bIsBusy = true
@@ -571,7 +578,6 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
 
-        // Trame de fin de transfert image : 4D 59 00 00 03 03
         if bService == 0x03 && bCmd == 0x03 {
             appendLog("Fin flux JPEG confirmée [03 03] : \(iReceivedImageChunks) paquets (\(xBleImageBuffer.count) octets)")
             if let zWriteChar = xPrimaryWriteCharacteristic {
@@ -582,7 +588,6 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
 
-        // Autres trames MoYoung (événements bouton, statut capteur, réponses commandes)
         appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
 
         if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
@@ -604,7 +609,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 } else if bWaitingCameraIdle {
                     bWaitingCameraIdle = false
                     xCameraIdleFallbackTask?.cancel()
-                    appendLog("Capteur libre (08 00) -> stabilisation 500 ms puis requête Service 03...")
+                    appendLog("Capteur libre (08 00) -> stabilisation 500 ms puis déclencheur IA...")
                     Task {
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         if !self.bIsBusy {
