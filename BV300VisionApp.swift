@@ -218,7 +218,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v3.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v4.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -340,11 +340,24 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
-    private func writeBytes(_ aBytes: [UInt8], to zChar: CBCharacteristic, label sLabel: String) {
+    private func buildMoYoungPacket(service bService: UInt8, cmd bCmd: UInt8, payload aPayload: [UInt8] = []) -> Data {
+        let iLen = UInt16(aPayload.count)
+        var aFrame: [UInt8] = [
+            0x4D,
+            0x59,
+            UInt8(iLen & 0xFF),
+            UInt8((iLen >> 8) & 0xFF),
+            bService,
+            bCmd
+        ]
+        aFrame.append(contentsOf: aPayload)
+        return Data(aFrame)
+    }
+
+    private func writeMoYoungPacket(_ zData: Data, to zChar: CBCharacteristic, label sLabel: String) {
         guard let zPeripheral = xPeripheral else { return }
-        let sHex = aBytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let sHex = zData.map { String(format: "%02X", $0) }.joined(separator: " ")
         appendLog("Envoi [\(zChar.uuid.uuidString)] (\(sLabel)) : \(sHex)")
-        let zData = Data(aBytes)
         let zWriteType: CBCharacteristicWriteType = zChar.properties.contains(.write) ? .withResponse : .withoutResponse
         zPeripheral.writeValue(zData, for: zChar, type: zWriteType)
     }
@@ -383,22 +396,22 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        let aCandidateCommands: [(String, [UInt8])] = [
-            ("MY_01_02_AI2", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x02]),
-            ("MY_02_01_AI", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x01, 0x08, 0x01]),
-            ("MY_02_02_IMG", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x02, 0x08, 0x01]),
-            ("MY_01_02_P1", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x01]),
-            ("MY_01_0A_THM", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x0A, 0x08, 0x01]),
-            ("MY_02_03_CAP", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x03, 0x08, 0x01])
+        let aCandidatePackets: [(String, Data)] = [
+            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02])),
+            ("MY_02_01_AI1", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x01])),
+            ("MY_02_01_RAW", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [])),
+            ("MY_02_02_IMG", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01])),
+            ("MY_01_02_THM", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x03])),
+            ("MY_01_0A_GET", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x01]))
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
-            for (iIndex, zCmd) in aCandidateCommands.enumerated() {
+            for (iIndex, zPacket) in aCandidatePackets.enumerated() {
                 if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
                     break
                 }
-                self.writeBytes(zCmd.1, to: zTargetChar, label: zCmd.0)
-                if iIndex < aCandidateCommands.count - 1 {
+                self.writeMoYoungPacket(zPacket.1, to: zTargetChar, label: zPacket.0)
+                if iIndex < aCandidatePackets.count - 1 {
                     try? await Task.sleep(nanoseconds: 1_800_000_000)
                 }
             }
@@ -430,7 +443,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 return
             }
             appendLog("Événement [\(sCharUuid)] : \(sHex)")
-            if sSourceIsButtonTrigger(sSource: sCharUuid, sHex: sHex) {
+            if sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
                 scheduleCaptureAfterCameraReady()
                 return
             }
@@ -442,7 +455,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             }
             return
         }
-        if iResponseLogCount < 20 {
+        if iResponseLogCount < 25 {
             iResponseLogCount += 1
             let sSample = zChunk.prefix(28).map { String(format: "%02X", $0) }.joined(separator: " ")
             appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sSample)")
@@ -474,10 +487,6 @@ final class BV300VisionController: NSObject, ObservableObject {
                 finishCurrentCycle(with: "Photo illisible.")
             }
         }
-    }
-
-    private func sSourceIsButtonTrigger(sSource: String, sHex: String) -> Bool {
-        return sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01")
     }
 
     private func uploadPhotoAndFinish(zJpegData: Data) async {
