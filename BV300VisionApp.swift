@@ -101,17 +101,6 @@ struct ContentView: View {
                         .cornerRadius(12)
                 }
                 .disabled(!xController.bIsConnected || xController.bIsBusy)
-                Button(action: {
-                    xController.startButtonCalibration()
-                }) {
-                    Text(xController.bLearningButton ? "APPUYEZ SUR LE BOUTON..." : "ENREGISTRER AUTRE BOUTON")
-                        .font(.system(size: 20, weight: .heavy))
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 60)
-                        .background(xController.bLearningButton ? Color(red: 0.2, green: 1.0, blue: 0.4) : Color.yellow)
-                        .cornerRadius(12)
-                }
-                .disabled(!xController.bIsConnected || xController.bIsBusy)
                 HStack(spacing: 10) {
                     Button(action: {
                         xController.toggleFreezeDisplay()
@@ -198,16 +187,14 @@ final class BV300VisionController: NSObject, ObservableObject {
     static let xShared = BV300VisionController()
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
     private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
-    private let sSavedTriggerKey: String = "bv300_saved_button_trigger_v2"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
-    @Published var bLearningButton: Bool = false
     @Published var bFreezeDisplay: Bool = false
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
-    @Published var sButtonModeLabel: String = "Actif (FE10 MoYoung)"
+    @Published var sButtonModeLabel: String = "Actif (FE10 -> FE11)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -221,21 +208,20 @@ final class BV300VisionController: NSObject, ObservableObject {
     private let xSpeechSynthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer()
     private var xBleImageBuffer: Data = Data()
     private var bReceivingBleImage: Bool = false
+    private var bWaitingCameraIdle: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
-    private var iLargeChunkLogCount: Int = 0
+    private var iResponseLogCount: Int = 0
+    private var xCameraIdleFallbackTask: Task<Void, Never>?
     private var xProbeTask: Task<Void, Never>?
     private var xTimeoutTask: Task<Void, Never>?
     private var xIntentContinuation: CheckedContinuation<String, Never>?
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v2.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v3.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
-        if let sSaved = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSaved.isEmpty {
-            sButtonModeLabel = "Personnalisé (\(String(sSaved.prefix(18))))"
-        }
         loadExistingLogFile()
         configureAudioSessionForGlasses()
         xCentralManager = CBCentralManager(
@@ -337,16 +323,8 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
-    func startButtonCalibration() {
-        guard bIsConnected, !bIsBusy else { return }
-        bLearningButton = true
-        sStatusMessage = "Appuyez sur le bouton des lunettes."
-        appendLog("Attente appui bouton...")
-        speakText("Appuyez sur le bouton des lunettes.")
-    }
-
     func runCaptureForSiriIntent() async -> String {
-        if bIsBusy {
+        if bIsBusy || bWaitingCameraIdle {
             return "Une analyse est déjà en cours."
         }
         if !bIsConnected {
@@ -371,28 +349,47 @@ final class BV300VisionController: NSObject, ObservableObject {
         zPeripheral.writeValue(zData, for: zChar, type: zWriteType)
     }
 
+    private func scheduleCaptureAfterCameraReady() {
+        guard bIsConnected, !bIsBusy, !bWaitingCameraIdle else { return }
+        bWaitingCameraIdle = true
+        sStatusMessage = "Enregistrement photo..."
+        appendLog("Appui bouton droit détecté -> attente fin capture capteur...")
+        playImmediateTriggerFeedback()
+        xCameraIdleFallbackTask?.cancel()
+        xCameraIdleFallbackTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !Task.isCancelled && self.bWaitingCameraIdle {
+                self.bWaitingCameraIdle = false
+                self.appendLog("Délai capteur écoulé -> lancement transfert BLE")
+                self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+            }
+        }
+    }
+
     func captureAndAnalyzeViaBle(bSpeakResultDirectly: Bool, bAlreadyAnnounced: Bool = false) {
         guard bIsConnected, !bIsBusy else { return }
         guard let zTargetChar = xPrimaryWriteCharacteristic else {
-            finishCurrentCycle(with: "Canal écriture introuvable.")
+            finishCurrentCycle(with: "Canal écriture FE11 introuvable.")
             return
         }
-        bLearningButton = false
+        bWaitingCameraIdle = false
+        xCameraIdleFallbackTask?.cancel()
         bIsBusy = true
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
         xBleImageBuffer.removeAll()
-        iLargeChunkLogCount = 0
+        iResponseLogCount = 0
         bReceivingBleImage = true
-        sStatusMessage = "Prise de photo..."
+        sStatusMessage = "Récupération photo..."
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        // Séquence MoYoung (4D 59) : teste les opcodes photo IA / capture sur le canal FE11
         let aCandidateCommands: [(String, [UInt8])] = [
-            ("MY_01_02_AI", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x01]),
-            ("MY_01_03_SNAP", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x03, 0x08, 0x01]),
-            ("MY_01_05_IMG", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x05, 0x08, 0x01]),
-            ("MY_01_06_REQ", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x06, 0x08, 0x01])
+            ("MY_01_02_AI2", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x02]),
+            ("MY_02_01_AI", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x01, 0x08, 0x01]),
+            ("MY_02_02_IMG", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x02, 0x08, 0x01]),
+            ("MY_01_02_P1", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x01]),
+            ("MY_01_0A_THM", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x0A, 0x08, 0x01]),
+            ("MY_02_03_CAP", [0x4D, 0x59, 0x04, 0x00, 0x02, 0x03, 0x08, 0x01])
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
@@ -402,7 +399,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 }
                 self.writeBytes(zCmd.1, to: zTargetChar, label: zCmd.0)
                 if iIndex < aCandidateCommands.count - 1 {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
                 }
             }
         }
@@ -426,51 +423,29 @@ final class BV300VisionController: NSObject, ObservableObject {
         return false
     }
 
-    private func handleDiscreteSignal(sSource: String, sHex: String) {
-        if isBatteryTelemetryPacket(sSource: sSource, sHex: sHex) {
-            return
-        }
-        let sSignature = "\(sSource):\(sHex)"
-        appendLog("Événement [\(sSource)] : \(sHex)")
-        if bLearningButton {
-            UserDefaults.standard.set(sSignature, forKey: sSavedTriggerKey)
-            bLearningButton = false
-            sButtonModeLabel = "Personnalisé (\(String(sSignature.prefix(18))))"
-            sStatusMessage = "Bouton enregistré."
-            appendLog("Bouton mémorisé -> \(sSignature)")
-            speakText("Bouton enregistré.")
-            return
-        }
-        if !bIsBusy {
-            if let sSavedSignature = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSavedSignature.isEmpty {
-                if sSignature == sSavedSignature {
-                    playImmediateTriggerFeedback()
-                    captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
-                }
+    private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
+        let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
+        if !bReceivingBleImage {
+            if isBatteryTelemetryPacket(sSource: sCharUuid, sHex: sHex) {
                 return
             }
-            // Détection native de l'appui court bouton droit BV300 (FE10 4D 59 1A 00 01 09 08 01...)
-            if sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
-                appendLog("Appui bouton droit BV300 détecté")
-                playImmediateTriggerFeedback()
+            appendLog("Événement [\(sCharUuid)] : \(sHex)")
+            if sSourceIsButtonTrigger(sSource: sCharUuid, sHex: sHex) {
+                scheduleCaptureAfterCameraReady()
+                return
+            }
+            if bWaitingCameraIdle && sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 00") {
+                bWaitingCameraIdle = false
+                xCameraIdleFallbackTask?.cancel()
+                appendLog("Capteur libre (08 00) -> envoi commande transfert BLE")
                 captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
             }
-        }
-    }
-
-    private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
-        if !bReceivingBleImage {
-            let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
-            handleDiscreteSignal(sSource: sCharUuid, sHex: sHex)
             return
         }
-        if zChunk.count <= 32 {
-            let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
-            appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sHex)")
-        } else if iLargeChunkLogCount < 6 {
-            iLargeChunkLogCount += 1
-            let sPrefixHex = zChunk.prefix(20).map { String(format: "%02X", $0) }.joined(separator: " ")
-            appendLog("Flux [\(sCharUuid)] (\(zChunk.count) o) : \(sPrefixHex)...")
+        if iResponseLogCount < 20 {
+            iResponseLogCount += 1
+            let sSample = zChunk.prefix(28).map { String(format: "%02X", $0) }.joined(separator: " ")
+            appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sSample)")
         }
         let zSoiMarker = Data([0xFF, 0xD8])
         let zEoiMarker = Data([0xFF, 0xD9])
@@ -499,6 +474,10 @@ final class BV300VisionController: NSObject, ObservableObject {
                 finishCurrentCycle(with: "Photo illisible.")
             }
         }
+    }
+
+    private func sSourceIsButtonTrigger(sSource: String, sHex: String) -> Bool {
+        return sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01")
     }
 
     private func uploadPhotoAndFinish(zJpegData: Data) async {
@@ -541,8 +520,10 @@ final class BV300VisionController: NSObject, ObservableObject {
     }
 
     private func finishCurrentCycle(with sMessage: String) {
+        xCameraIdleFallbackTask?.cancel()
         xProbeTask?.cancel()
         xTimeoutTask?.cancel()
+        bWaitingCameraIdle = false
         bReceivingBleImage = false
         bIsBusy = false
         xBleImageBuffer.removeAll()
@@ -605,7 +586,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
             bIsConnected = false
-            bLearningButton = false
+            bWaitingCameraIdle = false
             xPeripheral = nil
             aWriteCharacteristics.removeAll()
             xPrimaryWriteCharacteristic = nil
@@ -634,7 +615,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                     if !aWriteCharacteristics.contains(where: { $0.uuid == zChar.uuid }) {
                         aWriteCharacteristics.append(zChar)
                     }
-                    if zChar.uuid.uuidString.hasPrefix("FE1") {
+                    if zChar.uuid == CBUUID(string: "FE11") {
                         xPrimaryWriteCharacteristic = zChar
                     } else if xPrimaryWriteCharacteristic == nil {
                         xPrimaryWriteCharacteristic = zChar
