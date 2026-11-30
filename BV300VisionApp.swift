@@ -194,7 +194,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
-    @Published var sButtonModeLabel: String = "Simple appui (Déclencheur IA)"
+    @Published var sButtonModeLabel: String = "Simple ou double appui (Flux 03 02)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -369,7 +369,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         guard bIsConnected, !bIsBusy, !bWaitingCameraIdle else { return }
         bWaitingCameraIdle = true
         sStatusMessage = "Enregistrement photo..."
-        appendLog("Simple appui bouton droit détecté -> attente fin capture capteur...")
+        appendLog("Appui bouton droit détecté -> attente fin capture capteur...")
         playImmediateTriggerFeedback()
         xCameraIdleFallbackTask?.cancel()
         xCameraIdleFallbackTask = Task {
@@ -401,26 +401,28 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        // 03 00 a été accepté (ACK FF 00) : test des modes Protobuf champ 2 (10 xx), valeurs 08 02..05,
-        // commandes suivantes du Service 03 (03 06..0A) et déclencheurs non testés du Service 01 (01 03, 01 06..08).
-        // Aucun appel au service audio 0x02.
+        // Sonde ciblée des commandes ayant renvoyé erreur 5 (paramètre attendu) :
+        // 03 01 (paramètres 08 03..05 et 08 xx 10 yy), 01 06, et commandes caméra 01 02/05/0A/0B et 02 00..02
         let aTriggerSteps: [(String, Data, UInt64)] = [
-            ("MY_03_00_1_1", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x01]), 1_200_000_000),
-            ("MY_03_00_1_2", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x02]), 1_200_000_000),
-            ("MY_03_00_1_3", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01, 0x10, 0x03]), 1_200_000_000),
-            ("MY_03_00_V2", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x02]), 1_200_000_000),
-            ("MY_03_00_V3", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x03]), 1_200_000_000),
-            ("MY_03_00_V4", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x04]), 1_200_000_000),
-            ("MY_03_00_V5", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x05]), 1_200_000_000),
-            ("MY_03_06_V1", buildMoYoungPacket(service: 0x03, cmd: 0x06, payload: [0x08, 0x01]), 1_100_000_000),
-            ("MY_03_07_V1", buildMoYoungPacket(service: 0x03, cmd: 0x07, payload: [0x08, 0x01]), 1_100_000_000),
-            ("MY_03_08_V1", buildMoYoungPacket(service: 0x03, cmd: 0x08, payload: [0x08, 0x01]), 1_100_000_000),
-            ("MY_03_09_V1", buildMoYoungPacket(service: 0x03, cmd: 0x09, payload: [0x08, 0x01]), 1_100_000_000),
-            ("MY_03_0A_V1", buildMoYoungPacket(service: 0x03, cmd: 0x0A, payload: [0x08, 0x01]), 1_100_000_000),
-            ("MY_01_03_V1", buildMoYoungPacket(service: 0x01, cmd: 0x03, payload: [0x08, 0x01]), 1_200_000_000),
-            ("MY_01_06_V1", buildMoYoungPacket(service: 0x01, cmd: 0x06, payload: [0x08, 0x01]), 1_200_000_000),
-            ("MY_01_07_V1", buildMoYoungPacket(service: 0x01, cmd: 0x07, payload: [0x08, 0x01]), 1_200_000_000),
-            ("MY_01_08_V1", buildMoYoungPacket(service: 0x01, cmd: 0x08, payload: [0x08, 0x01]), 1_200_000_000)
+            ("MY_03_01_V3", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x03]), 700_000_000),
+            ("MY_03_01_V4", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x04]), 700_000_000),
+            ("MY_03_01_V5", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x05]), 700_000_000),
+            ("MY_03_01_1_1", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x01, 0x10, 0x01]), 700_000_000),
+            ("MY_03_01_1_2", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x01, 0x10, 0x02]), 700_000_000),
+            ("MY_03_01_2_1", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x02, 0x10, 0x01]), 700_000_000),
+            ("MY_03_01_F2", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x10, 0x01]), 700_000_000),
+            ("MY_01_06_V0", buildMoYoungPacket(service: 0x01, cmd: 0x06, payload: [0x08, 0x00]), 650_000_000),
+            ("MY_01_06_V2", buildMoYoungPacket(service: 0x01, cmd: 0x06, payload: [0x08, 0x02]), 650_000_000),
+            ("MY_01_06_1_1", buildMoYoungPacket(service: 0x01, cmd: 0x06, payload: [0x08, 0x01, 0x10, 0x01]), 650_000_000),
+            ("MY_01_02_V1", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_01_02_V2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 650_000_000),
+            ("MY_01_05_V1", buildMoYoungPacket(service: 0x01, cmd: 0x05, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_01_0A_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_01_0B_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0B, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_02_00_V1", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_02_01_V1", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x01]), 650_000_000),
+            ("MY_02_01_V2", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02]), 650_000_000),
+            ("MY_02_02_V1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01]), 650_000_000)
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
@@ -437,7 +439,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 22_000_000_000)
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -588,7 +590,17 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
 
-        appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
+        if bService == 0xFF && bCmd == 0x00 && zPayload.count > 4 {
+            let zMsgData = zPayload.subdata(in: (zPayload.startIndex + 4)..<zPayload.endIndex)
+            let sAscii = String(bytes: zMsgData.filter { $0 >= 32 && $0 <= 126 }, encoding: .ascii) ?? ""
+            if !sAscii.isEmpty {
+                appendLog("Trame [\(sCharUuid)] S:FF C:00 (\(zFrame.count) o) [\(sAscii)] : \(sHex)")
+            } else {
+                appendLog("Trame [\(sCharUuid)] S:FF C:00 (\(zFrame.count) o) : \(sHex)")
+            }
+        } else {
+            appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
+        }
 
         if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
             let bStateTag = zPayload[zPayload.startIndex]
