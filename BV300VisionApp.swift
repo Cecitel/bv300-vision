@@ -118,7 +118,7 @@ struct ContentView: View {
 final class BV300VisionController: NSObject, ObservableObject {
     static let xShared = BV300VisionController()
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
-    private let sApiToken: String = "VOTRE_JETON_SECRET_PERSONNEL"
+    private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
     // Inscrire ici la suite hexadécimale exacte relevée lors de l'appui bouton (ex: "BC 02 01 00")
     private let sButtonTriggerHex: String = ""
