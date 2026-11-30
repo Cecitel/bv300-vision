@@ -1,621 +1,827 @@
 import SwiftUI
 import CoreBluetooth
 import AVFoundation
+import AudioToolbox
 import UIKit
+import AppIntents
 
-// ============================================================================
-// CONFIGURATION API CÉCITEL
-// ============================================================================
-private let sApiUrl: String = "https://www.cecitel.fr/api-cecitel.php"
-private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
-
-private let sVisionPrompt: String = """
-Tu es l'assistant visuel d'une personne aveugle portant des lunettes connectées. \
-Décris la scène en français de manière claire, factuelle, concise et structurée \
-(obstacles immédiats, personnes, textes lisibles, environnement général), \
-sans astérisques ni mise en forme Markdown pour une lecture vocale fluide.
-"""
-
-// ============================================================================
-// UTILITAIRE HEXADÉCIMAL
-// ============================================================================
-private extension Data {
-    var hexString: String {
-        map { String(format: "%02X", $0) }.joined(separator: " ")
+@main
+struct BV300VisionApp: App {
+    @StateObject private var xController = BV300VisionController.xShared
+    var body: some Scene {
+        WindowGroup {
+            ContentView(xController: xController)
+                .onAppear {
+                    xController.startBluetooth()
+                }
+        }
     }
 }
 
-// ============================================================================
-// GESTIONNAIRE BLE BV300 + RECONSTRUCTION JPEG + API CÉCITEL + SYNTHÈSE VOCALE
-// ============================================================================
-final class BV300Manager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, AVSpeechSynthesizerDelegate {
-    @Published var sStatus: String = "Initialisation Bluetooth..."
-    @Published var sAiDescription: String = ""
-    @Published var sLogs: String = ""
-    @Published var xLastImage: UIImage?
+struct ObserverEnvironnementIntent: AppIntent {
+    static var title: LocalizedStringResource = "Observer"
+    static var description = IntentDescription("Prend une photo via les lunettes Blackview BV300 et lit la description vocale.")
+    static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let sResult = await BV300VisionController.xShared.runCaptureForSiriIntent()
+        return .result(dialog: IntentDialog(stringLiteral: sResult))
+    }
+}
+
+struct BV300ShortcutsProvider: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: ObserverEnvironnementIntent(),
+            phrases: [
+                "Observer avec \(.applicationName)",
+                "Décrire avec \(.applicationName)"
+            ],
+            shortTitle: "Observer",
+            systemImageName: "eyeglasses"
+        )
+    }
+}
+
+struct LogLineItem: Identifiable, Hashable {
+    let id = UUID()
+    let sText: String
+}
+
+struct ContentView: View {
+    @ObservedObject var xController: BV300VisionController
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                Text("CÉCITEL VISION")
+                    .font(.system(size: 28, weight: .heavy))
+                    .foregroundColor(Color(red: 0.2, green: 0.85, blue: 1.0))
+                    .accessibilityAddTraits(.isHeader)
+                Text(xController.sStatusMessage)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.yellow)
+                    .multilineTextAlignment(.center)
+                    .padding(14)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(white: 0.1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color.yellow, lineWidth: 3)
+                    )
+                    .cornerRadius(12)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(xController.sGattSummary)
+                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
+                    Text("Bouton droit : \(xController.sButtonModeLabel)")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.yellow)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(white: 0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color(red: 0.2, green: 1.0, blue: 0.4), lineWidth: 3)
+                )
+                .cornerRadius(12)
+                Button(action: {
+                    xController.captureAndAnalyzeViaBle(bSpeakResultDirectly: true)
+                }) {
+                    Text("ANALYSER MAINTENANT")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 64)
+                        .background(xController.bIsConnected && !xController.bIsBusy ? Color(red: 0.0, green: 0.45, blue: 1.0) : Color(white: 0.25))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color(red: 0.4, green: 0.85, blue: 1.0), lineWidth: 3)
+                        )
+                        .cornerRadius(12)
+                }
+                .disabled(!xController.bIsConnected || xController.bIsBusy)
+                HStack(spacing: 10) {
+                    Button(action: {
+                        xController.toggleFreezeDisplay()
+                    }) {
+                        Text(xController.bFreezeDisplay ? "REPRENDRE" : "FIGER ÉCRAN")
+                            .font(.system(size: 18, weight: .heavy))
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity, minHeight: 58)
+                            .background(xController.bFreezeDisplay ? Color(red: 0.2, green: 1.0, blue: 0.4) : Color(red: 0.2, green: 0.85, blue: 1.0))
+                            .cornerRadius(12)
+                    }
+                    Button(action: {
+                        xController.clearLogs()
+                    }) {
+                        Text("EFFACER LOGS")
+                            .font(.system(size: 18, weight: .heavy))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, minHeight: 58)
+                            .background(Color.red)
+                            .cornerRadius(12)
+                    }
+                }
+                Button(action: {
+                    xController.copyAllLogsToClipboard()
+                }) {
+                    Text("COPIER TOUS LES LOGS (\(xController.iTotalLogLines))")
+                        .font(.system(size: 20, weight: .heavy))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 60)
+                        .background(Color.orange)
+                        .cornerRadius(12)
+                }
+                if !xController.sLastDescription.isEmpty {
+                    Text(xController.sLastDescription)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color(white: 0.1))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color(red: 0.2, green: 0.85, blue: 1.0), lineWidth: 3)
+                        )
+                        .cornerRadius(12)
+                    Button(action: {
+                        xController.speakText(xController.sLastDescription)
+                    }) {
+                        Text("RELIRE")
+                            .font(.system(size: 22, weight: .heavy))
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                            .background(Color(red: 0.2, green: 0.85, blue: 1.0))
+                            .cornerRadius(12)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(xController.bFreezeDisplay ? "LOGS (ÉCRAN FIGÉ)" : "LOGS EN DIRECT")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.orange)
+                    ForEach(xController.aVisibleLogs) { zItem in
+                        Text(zItem.sText)
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(white: 0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.orange, lineWidth: 2)
+                )
+                .cornerRadius(12)
+            }
+            .padding(14)
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+}
+
+@MainActor
+final class BV300VisionController: NSObject, ObservableObject {
+    static let xShared = BV300VisionController()
+    private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
+    private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
+    private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
     @Published var bIsConnected: Bool = false
-    @Published var bHasSavedTrigger: Bool = false
-
-    private var xCentral: CBCentralManager!
+    @Published var bIsBusy: Bool = false
+    @Published var bFreezeDisplay: Bool = false
+    @Published var iTotalLogLines: Int = 0
+    @Published var sStatusMessage: String = "Recherche des lunettes..."
+    @Published var sGattSummary: String = "Canaux : en attente..."
+    @Published var sButtonModeLabel: String = "Simple appui (Service 03 IA)"
+    @Published var sLastDescription: String = ""
+    @Published var aVisibleLogs: [LogLineItem] = []
+    private var aAllLogsBuffer: [LogLineItem] = []
+    private let xLogFileUrl: URL
+    private let xTimeFormatter: DateFormatter
+    private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
-    private var xCharNotify: CBCharacteristic?
-    private var xCharWrite: CBCharacteristic?
-
-    private let xUuidFE10 = CBUUID(string: "FE10")
-    private let xUuidFE11 = CBUUID(string: "FE11")
-    private let xUuidFE12 = CBUUID(string: "FE12")
-
-    private let sSavedPeripheralKey = "bv300_peripheral_uuid"
-    private let sSavedCmdKey = "bv300_valid_trigger_cmd"
-
-    // Tampons de réassemblage BLE et JPEG
-    private var xRxBuffer = Data()
-    private var xJpegBuffer = Data()
-    private var iChunkCount: Int = 0
-
-    // Gestion simple appui et sondage automatique sur FE11
-    private var bPendingSingleClick: Bool = false
-    private var xProbeTimer: Timer?
-    private var iProbeIndex: Int = 0
-    private var xLastProbeCommand: Data?
-
-    // Liste ordonnée des commandes candidates non encore testées (groupes 03, 01, 02)
-    private let aCandidateCommands: [(label: String, packet: Data)] = [
-        ("03 01 (déclenchement média sans param)", Data([0x4D, 0x59, 0x00, 0x00, 0x03, 0x01])),
-        ("03 01 08 01 (déclenchement photo IA)", Data([0x4D, 0x59, 0x02, 0x00, 0x03, 0x01, 0x08, 0x01])),
-        ("03 04 08 01 (capture flux 03 04)", Data([0x4D, 0x59, 0x02, 0x00, 0x03, 0x04, 0x08, 0x01])),
-        ("01 02 08 03 (action système 03)", Data([0x4D, 0x59, 0x02, 0x00, 0x01, 0x02, 0x08, 0x03])),
-        ("01 02 08 04 (action système 04)", Data([0x4D, 0x59, 0x02, 0x00, 0x01, 0x02, 0x08, 0x04])),
-        ("01 02 08 06 (action système 06)", Data([0x4D, 0x59, 0x02, 0x00, 0x01, 0x02, 0x08, 0x06])),
-        ("02 01 08 01 (assistant IA 02 01)", Data([0x4D, 0x59, 0x02, 0x00, 0x02, 0x01, 0x08, 0x01])),
-        ("02 02 08 01 (assistant IA 02 02)", Data([0x4D, 0x59, 0x02, 0x00, 0x02, 0x02, 0x08, 0x01]))
-    ]
-
-    private let xSynthesizer = AVSpeechSynthesizer()
+    private var aWriteCharacteristics: [CBCharacteristic] = []
+    private var xPrimaryWriteCharacteristic: CBCharacteristic?
+    private var aNotifyCharacteristics: [CBCharacteristic] = []
+    private let xSpeechSynthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer()
+    private var xBleFrameBuffer: Data = Data()
+    private var xBleImageBuffer: Data = Data()
+    private var iReceivedImageChunks: Int = 0
+    private var bReceivingBleImage: Bool = false
+    private var bWaitingCameraIdle: Bool = false
+    private var bCameraCaptureInProgress: Bool = false
+    private var bSpeakDirectlyOnFinish: Bool = true
+    private var xCameraIdleFallbackTask: Task<Void, Never>?
+    private var xProbeTask: Task<Void, Never>?
+    private var xTimeoutTask: Task<Void, Never>?
+    private var xEoiFallbackTask: Task<Void, Never>?
+    private var xIntentContinuation: CheckedContinuation<String, Never>?
 
     override init() {
+        let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v7.txt")
+        xTimeFormatter = DateFormatter()
+        xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
-        bHasSavedTrigger = (UserDefaults.standard.data(forKey: sSavedCmdKey) != nil)
-        configureAudioSession()
-        xSynthesizer.delegate = self
-        xCentral = CBCentralManager(delegate: self, queue: nil)
+        loadExistingLogFile()
+        configureAudioSessionForGlasses()
+        xCentralManager = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: "fr.cecitel.bv300.bleonly"]
+        )
     }
 
-    // ------------------------------------------------------------------------
-    // 1. AUDIO BLUETOOTH (ROUTAGE VERS HAUT-PARLEURS DES LUNETTES)
-    // ------------------------------------------------------------------------
-    private func configureAudioSession() {
+    private func loadExistingLogFile() {
+        guard let sContent = try? String(contentsOf: xLogFileUrl, encoding: .utf8), !sContent.isEmpty else { return }
+        let aLines = sContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        aAllLogsBuffer = aLines.suffix(500).map { LogLineItem(sText: $0) }
+        aVisibleLogs = aAllLogsBuffer
+        iTotalLogLines = aLines.count
+    }
+
+    private func appendLog(_ sMessage: String) {
+        let sLine = "[\(xTimeFormatter.string(from: Date()))] \(sMessage)"
+        let zItem = LogLineItem(sText: sLine)
+        aAllLogsBuffer.append(zItem)
+        if aAllLogsBuffer.count > 500 {
+            aAllLogsBuffer.removeFirst()
+        }
+        iTotalLogLines += 1
+        if !bFreezeDisplay {
+            aVisibleLogs = aAllLogsBuffer
+        }
+        if let zData = (sLine + "\n").data(using: .utf8) {
+            if FileManager.default.fileExists(atPath: xLogFileUrl.path) {
+                if let zHandle = try? FileHandle(forWritingTo: xLogFileUrl) {
+                    zHandle.seekToEndOfFile()
+                    zHandle.write(zData)
+                    try? zHandle.close()
+                }
+            } else {
+                try? zData.write(to: xLogFileUrl, options: .atomic)
+            }
+        }
+    }
+
+    func toggleFreezeDisplay() {
+        bFreezeDisplay.toggle()
+        if !bFreezeDisplay {
+            aVisibleLogs = aAllLogsBuffer
+        }
+    }
+
+    func clearLogs() {
+        try? "".write(to: xLogFileUrl, atomically: true, encoding: .utf8)
+        aAllLogsBuffer.removeAll()
+        aVisibleLogs.removeAll()
+        iTotalLogLines = 0
+        sStatusMessage = "Logs effacés."
+        appendLog("--- NOUVELLE SESSION DE LOGS ---")
+    }
+
+    func copyAllLogsToClipboard() {
+        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n--- JOURNAL ---\n"
+        let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
+        UIPasteboard.general.string = sHeader + sDiskLogs
+        sStatusMessage = "Logs copiés."
+        speakText("Logs copiés.")
+    }
+
+    private func configureAudioSessionForGlasses() {
+        let zAudioSession = AVAudioSession.sharedInstance()
         do {
-            let xSession = AVAudioSession.sharedInstance()
-            try xSession.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-            )
-            try xSession.setActive(true)
+            try zAudioSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try zAudioSession.setActive(true)
         } catch {
-            log("Erreur session audio : \(error.localizedDescription)")
+            appendLog("Erreur audio : \(error.localizedDescription)")
         }
     }
 
-    func speak(_ sText: String) {
-        DispatchQueue.main.async {
-            if self.xSynthesizer.isSpeaking {
-                self.xSynthesizer.stopSpeaking(at: .immediate)
+    private func playImmediateTriggerFeedback() {
+        configureAudioSessionForGlasses()
+        AudioServicesPlaySystemSound(1113)
+        speakText("Photo.")
+    }
+
+    func speakText(_ sText: String) {
+        configureAudioSessionForGlasses()
+        if xSpeechSynthesizer.isSpeaking {
+            xSpeechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        let zUtterance = AVSpeechUtterance(string: sText)
+        zUtterance.voice = AVSpeechSynthesisVoice(language: "fr-FR")
+        zUtterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        zUtterance.volume = 1.0
+        xSpeechSynthesizer.speak(zUtterance)
+    }
+
+    func startBluetooth() {
+        if xCentralManager.state == .poweredOn && xPeripheral == nil {
+            sStatusMessage = "Recherche des lunettes..."
+            appendLog("Scan Bluetooth démarré")
+            xCentralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        }
+    }
+
+    func runCaptureForSiriIntent() async -> String {
+        if bIsBusy || bWaitingCameraIdle {
+            return "Une analyse est déjà en cours."
+        }
+        if !bIsConnected {
+            startBluetooth()
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !bIsConnected {
+                return "Les lunettes ne sont pas connectées."
             }
-            let xUtterance = AVSpeechUtterance(string: sText)
-            xUtterance.voice = AVSpeechSynthesisVoice(language: "fr-FR")
-            xUtterance.rate = 0.52
-            self.xSynthesizer.speak(xUtterance)
+        }
+        return await withCheckedContinuation { zContinuation in
+            xIntentContinuation = zContinuation
+            captureAndAnalyzeViaBle(bSpeakResultDirectly: false, bAlreadyAnnounced: true)
         }
     }
 
-    private func log(_ sMessage: String) {
-        let xFormatter = DateFormatter()
-        xFormatter.dateFormat = "HH:mm:ss.SSS"
-        let sLine = "[\(xFormatter.string(from: Date()))] \(sMessage)"
-        DispatchQueue.main.async {
-            self.sLogs = sLine + "\n" + String(self.sLogs.prefix(6000))
+    private func buildMoYoungPacket(service bService: UInt8, cmd bCmd: UInt8, payload aPayload: [UInt8] = []) -> Data {
+        let iLen = UInt16(aPayload.count)
+        var aFrame: [UInt8] = [
+            0x4D,
+            0x59,
+            UInt8(iLen & 0xFF),
+            UInt8((iLen >> 8) & 0xFF),
+            bService,
+            bCmd
+        ]
+        aFrame.append(contentsOf: aPayload)
+        return Data(aFrame)
+    }
+
+    private func writeMoYoungPacket(_ zData: Data, to zChar: CBCharacteristic, label sLabel: String) {
+        guard let zPeripheral = xPeripheral else { return }
+        let sHex = zData.map { String(format: "%02X", $0) }.joined(separator: " ")
+        appendLog("Envoi [\(String(zChar.uuid.uuidString.prefix(8)))] (\(sLabel)) : \(sHex)")
+        let zWriteType: CBCharacteristicWriteType = zChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        zPeripheral.writeValue(zData, for: zChar, type: zWriteType)
+    }
+
+    private func scheduleCaptureAfterCameraReady() {
+        guard bIsConnected, !bIsBusy, !bWaitingCameraIdle else { return }
+        bWaitingCameraIdle = true
+        sStatusMessage = "Enregistrement photo..."
+        appendLog("Simple appui bouton droit détecté -> attente fin capture capteur...")
+        playImmediateTriggerFeedback()
+        xCameraIdleFallbackTask?.cancel()
+        xCameraIdleFallbackTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled && self.bWaitingCameraIdle {
+                self.bWaitingCameraIdle = false
+                self.appendLog("Délai capteur écoulé -> lancement requête Service 03")
+                self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+            }
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 2. CONNEXION COREBLUETOOTH
-    // ------------------------------------------------------------------------
-    func startScan() {
-        guard xCentral.state == .poweredOn else {
-            sStatus = "Bluetooth désactivé"
+    func captureAndAnalyzeViaBle(bSpeakResultDirectly: Bool, bAlreadyAnnounced: Bool = false) {
+        guard bIsConnected, !bIsBusy else { return }
+        guard let zTargetChar = xPrimaryWriteCharacteristic else {
+            finishCurrentCycle(with: "Canal écriture FE11 introuvable.")
             return
         }
-        if let sSavedUuid = UserDefaults.standard.string(forKey: sSavedPeripheralKey),
-           let xUuid = UUID(uuidString: sSavedUuid) {
-            let aKnown = xCentral.retrievePeripherals(withIdentifiers: [xUuid])
-            if let xKnown = aKnown.first {
-                sStatus = "Reconnexion à \(xKnown.name ?? "BV300")..."
-                log(sStatus)
-                xPeripheral = xKnown
-                xKnown.delegate = self
-                xCentral.connect(xKnown, options: nil)
-                return
-            }
+        bWaitingCameraIdle = false
+        bCameraCaptureInProgress = false
+        xCameraIdleFallbackTask?.cancel()
+        xEoiFallbackTask?.cancel()
+        bIsBusy = true
+        bSpeakDirectlyOnFinish = bSpeakResultDirectly
+        xBleImageBuffer.removeAll()
+        iReceivedImageChunks = 0
+        bReceivingBleImage = true
+        sStatusMessage = "Récupération photo..."
+        if bSpeakResultDirectly && !bAlreadyAnnounced {
+            playImmediateTriggerFeedback()
         }
-        sStatus = "Recherche des lunettes BV300..."
-        log(sStatus)
-        xCentral.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-    }
-
-    func resetSavedTrigger() {
-        UserDefaults.standard.removeObject(forKey: sSavedCmdKey)
-        bHasSavedTrigger = false
-        xLastProbeCommand = nil
-        sStatus = "Commande simple appui réinitialisée"
-        log(sStatus)
-        speak("Commande simple appui réinitialisée.")
-    }
-
-    func triggerManualProbeOrCapture() {
-        guard bIsConnected, xCharWrite != nil else {
-            speak("Lunettes non connectées.")
-            return
-        }
-        if let xSavedCmd = UserDefaults.standard.data(forKey: sSavedCmdKey) {
-            log("Envoi commande mémorisée : \(xSavedCmd.hexString)")
-            writeToFE11(xSavedCmd)
-        } else {
-            startSingleClickProbe()
-        }
-    }
-
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
-            startScan()
-        } else {
-            bIsConnected = false
-            sStatus = "Bluetooth indisponible (\(central.state.rawValue))"
-        }
-    }
-
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let sName = (peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? "").uppercased()
-        if sName.contains("BV300") || sName.contains("BV") || sName.contains("GLASS") || sName.contains("SMART") {
-            xCentral.stopScan()
-            xPeripheral = peripheral
-            peripheral.delegate = self
-            UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: sSavedPeripheralKey)
-            sStatus = "Connexion à \(peripheral.name ?? "BV300")..."
-            log(sStatus)
-            xCentral.connect(peripheral, options: nil)
-        }
-    }
-
-    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        bIsConnected = true
-        xRxBuffer.removeAll(keepingCapacity: true)
-        xJpegBuffer.removeAll(keepingCapacity: true)
-        sStatus = "Connecté à \(peripheral.name ?? "BV300") — découverte services..."
-        log(sStatus)
-        peripheral.discoverServices(nil)
-    }
-
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        bIsConnected = false
-        xCharNotify = nil
-        xCharWrite = nil
-        stopProbeTimer()
-        sStatus = "Lunettes déconnectées — reconnexion..."
-        log(sStatus)
-        xCentral.connect(peripheral, options: nil)
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let aServices = peripheral.services else { return }
-        for xService in aServices {
-            peripheral.discoverCharacteristics([xUuidFE10, xUuidFE11, xUuidFE12], for: xService)
-        }
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let aChars = service.characteristics else { return }
-        for xChar in aChars {
-            if xChar.uuid == xUuidFE10 {
-                xCharNotify = xChar
-                peripheral.setNotifyValue(true, for: xChar)
-                log("Notification activée sur FE10")
-            } else if xChar.uuid == xUuidFE11 {
-                xCharWrite = xChar
-                log("Canal d'écriture prêt sur FE11")
-            } else if xChar.uuid == xUuidFE12 && xChar.properties.contains(.notify) {
-                peripheral.setNotifyValue(true, for: xChar)
-                log("Notification activée sur FE12")
-            }
-        }
-        if xCharNotify != nil && xCharWrite != nil {
-            sStatus = "Lunettes BV300 prêtes (appuyez sur le bouton)"
-            speak("Lunettes prêtes.")
-        }
-    }
-
-    private func writeToFE11(_ xPacket: Data) {
-        guard let xP = xPeripheral, let xW = xCharWrite else { return }
-        let eWriteType: CBCharacteristicWriteType = xW.properties.contains(.write) ? .withResponse : .withoutResponse
-        xP.writeValue(xPacket, for: xW, type: eWriteType)
-    }
-
-    // ------------------------------------------------------------------------
-    // 3. RÉASSEMBLAGE DES TRAMES 4D 59 (GESTION DU DÉCOUPAGE MTU BLE)
-    // ------------------------------------------------------------------------
-    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, let xIncoming = characteristic.value, !xIncoming.isEmpty else { return }
-        xRxBuffer.append(xIncoming)
-        parseRxBuffer()
-    }
-
-    private func parseRxBuffer() {
-        while xRxBuffer.count >= 6 {
-            // Synchronisation sur l'en-tête 4D 59
-            if xRxBuffer[0] != 0x4D || xRxBuffer[1] != 0x59 {
-                if let xRange = xRxBuffer.firstRange(of: Data([0x4D, 0x59])) {
-                    xRxBuffer = Data(xRxBuffer.dropFirst(xRange.lowerBound))
-                    if xRxBuffer.count < 6 { break }
-                } else {
-                    xRxBuffer.removeAll(keepingCapacity: true)
+        // Service 0x03 (transfert image IA confirmé par les trames 4D 59 ... 03 02)
+        // Aucun appel au service audio 0x02
+        let aService03Steps: [(String, Data, UInt64)] = [
+            ("MY_03_01_P1", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x01]), 1_400_000_000),
+            ("MY_03_01_EMPTY", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: []), 1_400_000_000),
+            ("MY_03_01_P2", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x02]), 1_400_000_000),
+            ("MY_03_01_P0", buildMoYoungPacket(service: 0x03, cmd: 0x01, payload: [0x08, 0x00]), 1_400_000_000),
+            ("MY_03_04_P1", buildMoYoungPacket(service: 0x03, cmd: 0x04, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_03_05_P1", buildMoYoungPacket(service: 0x03, cmd: 0x05, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_03_00_P1", buildMoYoungPacket(service: 0x03, cmd: 0x00, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_03_02_P1", buildMoYoungPacket(service: 0x03, cmd: 0x02, payload: [0x08, 0x01]), 1_300_000_000)
+        ]
+        xProbeTask?.cancel()
+        xProbeTask = Task {
+            for zStep in aService03Steps {
+                while self.bCameraCaptureInProgress && !Task.isCancelled && self.bReceivingBleImage {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty || self.iReceivedImageChunks > 0 {
                     break
                 }
+                self.writeMoYoungPacket(zStep.1, to: zTargetChar, label: zStep.0)
+                try? await Task.sleep(nanoseconds: zStep.2)
             }
-
-            // Longueur Protobuf après les 2 octets de commande => taille totale = 6 + payloadLen
-            let iPayloadLen = Int(xRxBuffer[2]) | (Int(xRxBuffer[3]) << 8)
-            let iTotalFrameLen = 6 + iPayloadLen
-
-            if iTotalFrameLen > 65535 {
-                xRxBuffer = Data(xRxBuffer.dropFirst(1))
-                continue
+        }
+        xTimeoutTask?.cancel()
+        xTimeoutTask = Task {
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            if !Task.isCancelled && self.bReceivingBleImage {
+                self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
+                self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
             }
-
-            if xRxBuffer.count < iTotalFrameLen {
-                // Trame coupée par le MTU BLE : attendre la notification suivante
-                break
-            }
-
-            let bCmdGroup = xRxBuffer[4]
-            let bCmdId = xRxBuffer[5]
-            let xPayload = iPayloadLen > 0 ? Data(xRxBuffer[6..<iTotalFrameLen]) : Data()
-            xRxBuffer = Data(xRxBuffer.dropFirst(iTotalFrameLen))
-
-            handleFrame(cmdGroup: bCmdGroup, cmdId: bCmdId, payload: xPayload)
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 4. ROUTAGE DES COMMANDES PROTOBUF DU PROTOCOLE 4D 59
-    // ------------------------------------------------------------------------
-    private func handleFrame(cmdGroup bGroup: UInt8, cmdId bId: UInt8, payload xPayload: Data) {
-        switch (bGroup, bId) {
-        case (0x01, 0x09):
-            handleButtonEvent(payload: xPayload)
-        case (0x03, 0x02):
-            handleJpegChunk(payload: xPayload)
-        case (0x03, 0x03):
-            handleJpegComplete()
-        case (0xFF, 0x00):
-            log("NACK (FF 00) reçu : \(xPayload.hexString)")
-        default:
-            log(String(format: "Trame %02X %02X (%d octets) : %@", bGroup, bId, xPayload.count, xPayload.hexString))
-        }
-    }
-
-    private func readVarint(from xData: Data, offset iOffset: inout Int) -> UInt64? {
-        var uResult: UInt64 = 0
-        var uShift: UInt64 = 0
-        while iOffset < xData.count {
-            let uByte = xData[iOffset]
+    private func readProtobufVarint(from zData: Data, at iOffset: inout Int) -> UInt64? {
+        var iResult: UInt64 = 0
+        var iShift: UInt64 = 0
+        while iOffset < zData.count {
+            let bByte = zData[zData.startIndex + iOffset]
             iOffset += 1
-            uResult |= UInt64(uByte & 0x7F) << uShift
-            if (uByte & 0x80) == 0 {
-                return uResult
+            iResult |= UInt64(bByte & 0x7F) << iShift
+            if (bByte & 0x80) == 0 {
+                return iResult
             }
-            uShift += 7
-            if uShift >= 64 { return nil }
+            iShift += 7
+            if iShift >= 64 {
+                return nil
+            }
         }
         return nil
     }
 
-    private func handleButtonEvent(payload xPayload: Data) {
-        var iOffset = 0
-        var iField1: UInt64?
-        var iField2: UInt64?
-
-        while iOffset < xPayload.count {
-            guard let uTag = readVarint(from: xPayload, offset: &iOffset) else { break }
-            let iField = Int(uTag >> 3)
-            let iWire = Int(uTag & 0x07)
-            if iWire == 0 {
-                guard let uVal = readVarint(from: xPayload, offset: &iOffset) else { break }
-                if iField == 1 { iField1 = uVal }
-                if iField == 2 { iField2 = uVal }
-            } else if iWire == 2 {
-                guard let uLen = readVarint(from: xPayload, offset: &iOffset) else { break }
-                iOffset += Int(uLen)
-            } else {
-                break
-            }
-        }
-
-        if iField2 == 1 {
-            // Double appui rapide (10 01) : les lunettes poussent spontanément le flux JPEG 03 02
-            bPendingSingleClick = false
-            sStatus = "Double appui détecté — réception photo en cours..."
-            log(sStatus)
-            return
-        }
-
-        if iField1 == 1 {
-            // Simple appui détecté (08 01) : attendre la libération du capteur (08 00)
-            bPendingSingleClick = true
-            sStatus = "Simple appui détecté — attente fin capture capteur..."
-            log(sStatus)
-        } else if iField1 == 0 && bPendingSingleClick {
-            // Capteur libéré (08 00) après simple appui : déclencher le flux IA sur FE11
-            bPendingSingleClick = false
-            if let xSavedCmd = UserDefaults.standard.data(forKey: sSavedCmdKey) {
-                sStatus = "Simple appui -> envoi commande IA mémorisée..."
-                log("\(sStatus) (\(xSavedCmd.hexString))")
-                writeToFE11(xSavedCmd)
-            } else {
-                startSingleClickProbe()
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // 5. SONDAGE AUTOMATIQUE DE LA COMMANDE SIMPLE APPUI SUR FE11
-    // ------------------------------------------------------------------------
-    private func startSingleClickProbe() {
-        stopProbeTimer()
-        iProbeIndex = 0
-        sStatus = "Recherche commande photo IA sur FE11..."
-        log(sStatus)
-        sendNextProbeCommand()
-        xProbeTimer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
-            self?.sendNextProbeCommand()
-        }
-    }
-
-    private func sendNextProbeCommand() {
-        guard iProbeIndex < aCandidateCommands.count else {
-            stopProbeTimer()
-            xLastProbeCommand = nil
-            sStatus = "Aucune commande BLE acceptée — utilisez le double appui"
-            log(sStatus)
-            speak("Commande simple appui non prise en charge par ce micrologiciel. Utilisez le double appui.")
-            return
-        }
-        let xCandidate = aCandidateCommands[iProbeIndex]
-        iProbeIndex += 1
-        xLastProbeCommand = xCandidate.packet
-        log("Test [\(iProbeIndex)/\(aCandidateCommands.count)] \(xCandidate.label) -> \(xCandidate.packet.hexString)")
-        writeToFE11(xCandidate.packet)
-    }
-
-    private func stopProbeTimer() {
-        xProbeTimer?.invalidate()
-        xProbeTimer = nil
-    }
-
-    // ------------------------------------------------------------------------
-    // 6. RECONSTRUCTION DU JPEG (PAQUETS 03 02 -> FIN 03 03)
-    // ------------------------------------------------------------------------
-    private func handleJpegChunk(payload xPayload: Data) {
+    private func parseService03ImageChunk(from zPayload: Data) -> (iChunkIndex: Int, zJpegSlice: Data)? {
         var iOffset = 0
         var iChunkIndex = 0
-        var xChunkBytes: Data?
-
-        while iOffset < xPayload.count {
-            guard let uTag = readVarint(from: xPayload, offset: &iOffset) else { break }
-            let iField = Int(uTag >> 3)
-            let iWire = Int(uTag & 0x07)
-            if iWire == 0 {
-                guard let uVal = readVarint(from: xPayload, offset: &iOffset) else { break }
-                if iField == 1 { iChunkIndex = Int(uVal) }
-            } else if iWire == 2 {
-                guard let uLen = readVarint(from: xPayload, offset: &iOffset) else { break }
-                let iLen = Int(uLen)
-                guard iOffset + iLen <= xPayload.count else { break }
-                if iField == 2 {
-                    xChunkBytes = Data(xPayload[iOffset..<(iOffset + iLen)])
+        var zExtractedSlice: Data?
+        while iOffset < zPayload.count {
+            guard let iTag = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+            let iFieldNumber = Int(iTag >> 3)
+            let iWireType = Int(iTag & 0x07)
+            if iWireType == 0 {
+                guard let iVal = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+                if iFieldNumber == 1 {
+                    iChunkIndex = Int(iVal)
                 }
-                iOffset += iLen
+            } else if iWireType == 2 {
+                guard let iLen = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+                let iByteLen = Int(iLen)
+                guard iOffset + iByteLen <= zPayload.count else { break }
+                if iFieldNumber == 2 {
+                    let iStart = zPayload.startIndex + iOffset
+                    zExtractedSlice = zPayload.subdata(in: iStart..<(iStart + iByteLen))
+                }
+                iOffset += iByteLen
             } else {
                 break
             }
         }
-
-        guard let xBytes = xChunkBytes, !xBytes.isEmpty else { return }
-
-        if iChunkIndex == 1 {
-            xJpegBuffer.removeAll(keepingCapacity: true)
-            iChunkCount = 0
-            // Si un sondage simple-clic vient de déclencher ce flux, mémoriser définitivement la commande
-            if let xWinningCmd = xLastProbeCommand {
-                stopProbeTimer()
-                UserDefaults.standard.set(xWinningCmd, forKey: sSavedCmdKey)
-                bHasSavedTrigger = true
-                xLastProbeCommand = nil
-                log("SUCCÈS : commande simple appui mémorisée -> \(xWinningCmd.hexString)")
-                speak("Commande simple appui mémorisée.")
-            }
+        if let zSlice = zExtractedSlice {
+            return (iChunkIndex, zSlice)
         }
-
-        xJpegBuffer.append(xBytes)
-        iChunkCount += 1
-        sStatus = "Réception photo BLE : paquet \(iChunkCount) (\(xJpegBuffer.count) octets)"
+        return nil
     }
 
-    private func handleJpegComplete() {
-        let xFinalData = xJpegBuffer
-        xJpegBuffer.removeAll(keepingCapacity: true)
+    private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
+        if sCharUuid == "2A19" {
+            return
+        }
+        if sCharUuid != "FE10" {
+            let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
+            appendLog("Notification [\(sCharUuid)] : \(sHex)")
+            return
+        }
+        xBleFrameBuffer.append(zChunk)
+        while !xBleFrameBuffer.isEmpty {
+            if xBleFrameBuffer.count >= 2 && (xBleFrameBuffer[xBleFrameBuffer.startIndex] != 0x4D || xBleFrameBuffer[xBleFrameBuffer.startIndex + 1] != 0x59) {
+                let zMagic = Data([0x4D, 0x59])
+                if let zRange = xBleFrameBuffer.range(of: zMagic) {
+                    xBleFrameBuffer.removeSubrange(xBleFrameBuffer.startIndex..<zRange.lowerBound)
+                } else {
+                    xBleFrameBuffer.removeAll()
+                    break
+                }
+            }
+            guard xBleFrameBuffer.count >= 6 else {
+                break
+            }
+            let iBase = xBleFrameBuffer.startIndex
+            let iPayloadLen = Int(xBleFrameBuffer[iBase + 2]) | (Int(xBleFrameBuffer[iBase + 3]) << 8)
+            let iTotalFrameLen = 6 + iPayloadLen
+            guard xBleFrameBuffer.count >= iTotalFrameLen else {
+                break
+            }
+            let zFrame = xBleFrameBuffer.subdata(in: iBase..<(iBase + iTotalFrameLen))
+            xBleFrameBuffer.removeSubrange(iBase..<(iBase + iTotalFrameLen))
+            handleCompleteMoYoungFrame(zFrame, from: sCharUuid)
+        }
+    }
 
-        guard xFinalData.count > 100,
-              xFinalData[0] == 0xFF,
-              xFinalData[1] == 0xD8,
-              let xImage = UIImage(data: xFinalData) else {
-            sStatus = "Erreur : JPEG invalide (\(xFinalData.count) octets)"
-            log(sStatus)
-            speak("Photo incomplète, veuillez recommencer.")
+    private func handleCompleteMoYoungFrame(_ zFrame: Data, from sCharUuid: String) {
+        let iBase = zFrame.startIndex
+        let bService = zFrame[iBase + 4]
+        let bCmd = zFrame[iBase + 5]
+        let zPayload = zFrame.subdata(in: (iBase + 6)..<zFrame.endIndex)
+        let sHex = zFrame.map { String(format: "%02X", $0) }.joined(separator: " ")
+
+        // Filtrer la télémétrie batterie répétitive (Service 01, Cmd 01)
+        if bService == 0x01 && bCmd == 0x01 {
             return
         }
 
-        xLastImage = xImage
-        sStatus = "Photo JPEG valide (\(Int(xImage.size.width))x\(Int(xImage.size.height)), \(xFinalData.count) octets)"
-        log(sStatus)
-        speak("Photo reçue. Analyse en cours.")
-        analyzeImage(jpegData: xFinalData)
-    }
-
-    // ------------------------------------------------------------------------
-    // 7. ANALYSE VISUELLE VIA API-CECITEL.PHP
-    // ------------------------------------------------------------------------
-    private func analyzeImage(jpegData xJpegData: Data) {
-        let sBase64 = xJpegData.base64EncodedString()
-        guard let xUrl = URL(string: sApiUrl) else { return }
-
-        var xRequest = URLRequest(url: xUrl)
-        xRequest.httpMethod = "POST"
-        xRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        xRequest.setValue(sApiToken, forHTTPHeaderField: "X-Cecitel-Token")
-
-        let dBody: [String: Any] = [
-            "action": "observer_init",
-            "image_base64": sBase64,
-            "question": sVisionPrompt
-        ]
-        xRequest.httpBody = try? JSONSerialization.data(withJSONObject: dBody)
-
-        URLSession.shared.dataTask(with: xRequest) { [weak self] xData, _, xError in
-            guard let self = self else { return }
-            if let xError = xError {
-                DispatchQueue.main.async {
-                    self.sStatus = "Erreur réseau IA : \(xError.localizedDescription)"
-                    self.speak("Erreur de connexion internet.")
-                }
-                return
+        // Réception d'un paquet JPEG sur Service 0x03, Cmd 0x02
+        if bService == 0x03 && bCmd == 0x02 {
+            if !bReceivingBleImage {
+                bIsBusy = true
+                bReceivingBleImage = true
+                bSpeakDirectlyOnFinish = true
+                xBleImageBuffer.removeAll()
+                iReceivedImageChunks = 0
+                sStatusMessage = "Réception photo..."
             }
-            guard let xData = xData,
-                  let dJson = try? JSONSerialization.jsonObject(with: xData) as? [String: Any] else {
-                DispatchQueue.main.async {
-                    self.sStatus = "Réponse IA illisible"
-                    self.speak("Réponse invalide du serveur.")
+            xProbeTask?.cancel()
+            if let zParsed = parseService03ImageChunk(from: zPayload) {
+                if zParsed.iChunkIndex == 1 || xBleImageBuffer.isEmpty {
+                    xBleImageBuffer.removeAll()
+                    iReceivedImageChunks = 0
+                    appendLog("Début flux JPEG [03 02] (paquet #\(zParsed.iChunkIndex), \(zParsed.zJpegSlice.count) o)")
                 }
-                return
-            }
-
-            let sExtracted = (dJson["reponse"] as? String) ?? (dJson["text"] as? String) ?? ""
-            let sClean = sExtracted.trimmingCharacters(in: .whitespacesAndNewlines)
-            DispatchQueue.main.async {
-                if sClean.isEmpty {
-                    self.sStatus = "Aucune description renvoyée"
-                    self.speak("Impossible d'analyser l'image.")
-                } else {
-                    self.sAiDescription = sClean
-                    self.sStatus = "Analyse terminée"
-                    self.log("IA : \(sClean)")
-                    self.speak(sClean)
+                iReceivedImageChunks += 1
+                xBleImageBuffer.append(zParsed.zJpegSlice)
+                if iReceivedImageChunks % 25 == 0 {
+                    appendLog("Flux JPEG : \(iReceivedImageChunks) paquets (\(xBleImageBuffer.count) octets)")
                 }
-            }
-        }.resume()
-    }
-}
-
-// ============================================================================
-// INTERFACE ACCESSIBLE HAUT CONTRASTE (NOIR / BLANC / BLEU)
-// ============================================================================
-struct ContentView: View {
-    @StateObject private var xManager = BV300Manager()
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Cécitel Vision BV300")
-                    .font(.title2.bold())
-                    .foregroundColor(.white)
-
-                Text(xManager.sStatus)
-                    .font(.body.bold())
-                    .foregroundColor(xManager.bIsConnected ? Color(red: 0.35, green: 0.75, blue: 1.0) : .white)
-                    .accessibilityLabel("État : \(xManager.sStatus)")
-
-                if let xImage = xManager.xLastImage {
-                    Image(uiImage: xImage)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxHeight: 200)
-                        .border(Color.blue, width: 2)
-                        .accessibilityLabel("Dernière photo reçue des lunettes")
-                }
-
-                if !xManager.sAiDescription.isEmpty {
-                    Text(xManager.sAiDescription)
-                        .font(.body)
-                        .foregroundColor(.white)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(white: 0.1))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.blue, lineWidth: 2))
-                }
-
-                Button(action: { xManager.triggerManualProbeOrCapture() }) {
-                    Text(xManager.bHasSavedTrigger ? "Déclencher photo IA (commande mémorisée)" : "Tester déclenchement photo IA (FE11)")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding()
-                        .background(Color.blue)
-                        .cornerRadius(10)
-                }
-
-                if xManager.bHasSavedTrigger {
-                    Button(action: { xManager.resetSavedTrigger() }) {
-                        Text("Réinitialiser la commande simple appui")
-                            .font(.subheadline.bold())
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color(white: 0.18))
-                            .cornerRadius(10)
+                if xBleImageBuffer.count > 1024 && xBleImageBuffer.suffix(2) == Data([0xFF, 0xD9]) {
+                    xEoiFallbackTask?.cancel()
+                    xEoiFallbackTask = Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if !Task.isCancelled && self.bReceivingBleImage && !self.xBleImageBuffer.isEmpty {
+                            self.appendLog("Fin JPEG détectée (EOI FF D9) après \(self.iReceivedImageChunks) paquets")
+                            self.finalizeReceivedBleJpeg()
+                        }
                     }
                 }
-
-                Button(action: { xManager.startScan() }) {
-                    Text("Rechercher / Reconnecter les lunettes")
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding()
-                        .background(Color(white: 0.18))
-                        .cornerRadius(10)
-                }
-
-                Text("Journal BLE")
-                    .font(.headline)
-                    .foregroundColor(Color(red: 0.35, green: 0.75, blue: 1.0))
-
-                Text(xManager.sLogs.isEmpty ? "En attente d'événements..." : xManager.sLogs)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                appendLog("Trame [03 02] non décodée (\(zPayload.count) o) : \(sHex.prefix(80))")
             }
-            .padding()
+            return
         }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+
+        // Trame de fin de transfert image : 4D 59 00 00 03 03
+        if bService == 0x03 && bCmd == 0x03 {
+            appendLog("Fin flux JPEG confirmée [03 03] : \(iReceivedImageChunks) paquets (\(xBleImageBuffer.count) octets)")
+            if let zWriteChar = xPrimaryWriteCharacteristic {
+                let zAck = buildMoYoungPacket(service: 0x03, cmd: 0x03, payload: [])
+                writeMoYoungPacket(zAck, to: zWriteChar, label: "ACK_03_03")
+            }
+            finalizeReceivedBleJpeg()
+            return
+        }
+
+        // Autres trames MoYoung (événements bouton, statut capteur, réponses commandes)
+        appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
+
+        if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
+            let bStateTag = zPayload[zPayload.startIndex]
+            let bStateVal = zPayload[zPayload.startIndex + 1]
+            if bStateTag == 0x08 && bStateVal == 0x01 {
+                if bReceivingBleImage {
+                    bCameraCaptureInProgress = true
+                    appendLog("Capture capteur en cours (08 01) -> pause boucle")
+                } else {
+                    scheduleCaptureAfterCameraReady()
+                }
+                return
+            }
+            if bStateTag == 0x08 && bStateVal == 0x00 {
+                if bCameraCaptureInProgress {
+                    bCameraCaptureInProgress = false
+                    appendLog("Capture capteur terminée (08 00)")
+                } else if bWaitingCameraIdle {
+                    bWaitingCameraIdle = false
+                    xCameraIdleFallbackTask?.cancel()
+                    appendLog("Capteur libre (08 00) -> stabilisation 500 ms puis requête Service 03...")
+                    Task {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if !self.bIsBusy {
+                            self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finalizeReceivedBleJpeg() {
+        xEoiFallbackTask?.cancel()
+        xProbeTask?.cancel()
+        xTimeoutTask?.cancel()
+        let zRawBuffer = xBleImageBuffer
+        let iChunks = iReceivedImageChunks
+        bReceivingBleImage = false
+        bCameraCaptureInProgress = false
+        xBleImageBuffer.removeAll()
+        iReceivedImageChunks = 0
+        guard !zRawBuffer.isEmpty else {
+            finishCurrentCycle(with: "Photo vide reçue des lunettes.")
+            return
+        }
+        let zSoiMarker = Data([0xFF, 0xD8])
+        let zEoiMarker = Data([0xFF, 0xD9])
+        guard let zSoiRange = zRawBuffer.range(of: zSoiMarker),
+              let zEoiRange = zRawBuffer.range(of: zEoiMarker, options: .backwards),
+              zSoiRange.lowerBound < zEoiRange.upperBound else {
+            appendLog("Marqueurs JPEG absents sur \(zRawBuffer.count) octets (\(iChunks) paquets)")
+            finishCurrentCycle(with: "Format photo invalide.")
+            return
+        }
+        let zCompleteJpeg = zRawBuffer.subdata(in: zSoiRange.lowerBound..<zEoiRange.upperBound)
+        if let zImage = UIImage(data: zCompleteJpeg), let zNormalizedJpeg = zImage.jpegData(compressionQuality: 0.85) {
+            sStatusMessage = "Analyse en cours..."
+            appendLog("JPEG valide (\(Int(zImage.size.width))x\(Int(zImage.size.height)), \(zCompleteJpeg.count) o), envoi serveur...")
+            Task {
+                await uploadPhotoAndFinish(zJpegData: zNormalizedJpeg)
+            }
+        } else {
+            appendLog("Échec décodage UIImage (\(zCompleteJpeg.count) o)")
+            finishCurrentCycle(with: "Photo illisible.")
+        }
+    }
+
+    private func uploadPhotoAndFinish(zJpegData: Data) async {
+        guard let zUrl = URL(string: sServerUrl) else {
+            finishCurrentCycle(with: "Adresse serveur invalide.")
+            return
+        }
+        let sBoundary = "Boundary-\(UUID().uuidString)"
+        var zRequest = URLRequest(url: zUrl)
+        zRequest.httpMethod = "POST"
+        zRequest.timeoutInterval = 25
+        zRequest.setValue("Bearer \(sApiToken)", forHTTPHeaderField: "Authorization")
+        zRequest.setValue("multipart/form-data; boundary=\(sBoundary)", forHTTPHeaderField: "Content-Type")
+        var zBody = Data()
+        zBody.append("--\(sBoundary)\r\n".data(using: .utf8)!)
+        zBody.append("Content-Disposition: form-data; name=\"photo\"; filename=\"bv300.jpg\"\r\n".data(using: .utf8)!)
+        zBody.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+        zBody.append(zJpegData)
+        zBody.append("\r\n--\(sBoundary)--\r\n".data(using: .utf8)!)
+        zRequest.httpBody = zBody
+        do {
+            let (zResponseData, zResponse) = try await URLSession.shared.data(for: zRequest)
+            guard let zHttpResponse = zResponse as? HTTPURLResponse else {
+                finishCurrentCycle(with: "Réponse serveur invalide.")
+                return
+            }
+            appendLog("Réponse HTTP \(zHttpResponse.statusCode)")
+            if let zJson = try JSONSerialization.jsonObject(with: zResponseData) as? [String: Any],
+               zHttpResponse.statusCode == 200,
+               let sDescription = zJson["description"] as? String {
+                sLastDescription = sDescription
+                finishCurrentCycle(with: sDescription)
+            } else {
+                finishCurrentCycle(with: "Erreur d'analyse serveur.")
+            }
+        } catch {
+            appendLog("Erreur réseau : \(error.localizedDescription)")
+            finishCurrentCycle(with: "Erreur de connexion Internet.")
+        }
+    }
+
+    private func finishCurrentCycle(with sMessage: String) {
+        xCameraIdleFallbackTask?.cancel()
+        xProbeTask?.cancel()
+        xTimeoutTask?.cancel()
+        xEoiFallbackTask?.cancel()
+        bWaitingCameraIdle = false
+        bCameraCaptureInProgress = false
+        bReceivingBleImage = false
+        bIsBusy = false
+        xBleImageBuffer.removeAll()
+        iReceivedImageChunks = 0
+        sStatusMessage = sMessage
+        if let zContinuation = xIntentContinuation {
+            xIntentContinuation = nil
+            zContinuation.resume(returning: sMessage)
+        } else if bSpeakDirectlyOnFinish {
+            speakText(sMessage)
+        }
     }
 }
 
-@main
-struct CecitelVisionApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
+extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate {
+    nonisolated func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard let aPeripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+              let zRestored = aPeripherals.first else { return }
+        Task { @MainActor in
+            xPeripheral = zRestored
+            zRestored.delegate = self
+            if zRestored.state == .connected {
+                zRestored.discoverServices(nil)
+            }
+        }
+    }
+
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        Task { @MainActor in
+            if central.state == .poweredOn {
+                startBluetooth()
+            } else if central.state == .poweredOff {
+                bIsConnected = false
+                sStatusMessage = "Bluetooth désactivé."
+            }
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let sName = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
+        Task { @MainActor in
+            let bMatches = aDeviceNamePrefixes.contains { sPrefix in
+                sName.localizedCaseInsensitiveContains(sPrefix)
+            }
+            guard bMatches else { return }
+            appendLog("Lunettes trouvées : \(sName)")
+            xCentralManager.stopScan()
+            xPeripheral = peripheral
+            peripheral.delegate = self
+            xCentralManager.connect(peripheral, options: nil)
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        Task { @MainActor in
+            appendLog("Connexion GATT établie")
+            peripheral.discoverServices(nil)
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            bIsConnected = false
+            bWaitingCameraIdle = false
+            bCameraCaptureInProgress = false
+            xBleFrameBuffer.removeAll()
+            xPeripheral = nil
+            aWriteCharacteristics.removeAll()
+            xPrimaryWriteCharacteristic = nil
+            aNotifyCharacteristics.removeAll()
+            sGattSummary = "Canaux : déconnecté"
+            appendLog("Lunettes déconnectées")
+            if bReceivingBleImage {
+                finishCurrentCycle(with: "Lunettes déconnectées.")
+            }
+            startBluetooth()
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let aServices = peripheral.services else { return }
+        for zService in aServices {
+            peripheral.discoverCharacteristics(nil, for: zService)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard let aCharacteristics = service.characteristics else { return }
+        Task { @MainActor in
+            for zChar in aCharacteristics {
+                if zChar.properties.contains(.write) || zChar.properties.contains(.writeWithoutResponse) {
+                    if !aWriteCharacteristics.contains(where: { $0.uuid == zChar.uuid }) {
+                        aWriteCharacteristics.append(zChar)
+                    }
+                    if zChar.uuid == CBUUID(string: "FE11") {
+                        xPrimaryWriteCharacteristic = zChar
+                    } else if xPrimaryWriteCharacteristic == nil {
+                        xPrimaryWriteCharacteristic = zChar
+                    }
+                }
+                if zChar.properties.contains(.notify) || zChar.properties.contains(.indicate) {
+                    if !aNotifyCharacteristics.contains(where: { $0.uuid == zChar.uuid }) {
+                        aNotifyCharacteristics.append(zChar)
+                        peripheral.setNotifyValue(true, for: zChar)
+                    }
+                }
+            }
+            let sActiveWrite = String((xPrimaryWriteCharacteristic?.uuid.uuidString ?? "AUCUN").prefix(8))
+            let sAllWrites = aWriteCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+            let sAllNotifies = aNotifyCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+            sGattSummary = "Actif: \(sActiveWrite) | Écr: \(sAllWrites) | Écoute: \(sAllNotifies)"
+            if xPrimaryWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
+                bIsConnected = true
+                sStatusMessage = "Lunettes connectées."
+                appendLog("Prêt -> \(sGattSummary)")
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, let zData = characteristic.value else { return }
+        let sShortUuid = String(characteristic.uuid.uuidString.prefix(8))
+        Task { @MainActor in
+            processIncomingBleChunk(zData, from: sShortUuid)
         }
     }
 }
