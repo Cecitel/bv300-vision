@@ -194,7 +194,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
-    @Published var sButtonModeLabel: String = "Actif (FE10 -> FE11)"
+    @Published var sButtonModeLabel: String = "Actif (Service 01 uniquement)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -209,7 +209,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var xBleImageBuffer: Data = Data()
     private var bReceivingBleImage: Bool = false
     private var bWaitingCameraIdle: Bool = false
-    private var bAiCaptureInProgress: Bool = false
+    private var bCameraCaptureInProgress: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
     private var iResponseLogCount: Int = 0
     private var xCameraIdleFallbackTask: Task<Void, Never>?
@@ -219,7 +219,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v6.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v7.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -387,7 +387,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
         bWaitingCameraIdle = false
-        bAiCaptureInProgress = false
+        bCameraCaptureInProgress = false
         xCameraIdleFallbackTask?.cancel()
         bIsBusy = true
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
@@ -398,21 +398,25 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        let aCandidateSteps: [(String, Data, UInt64)] = [
-            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 3_500_000_000),
-            ("MY_02_02_F2_0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x02, 0x10, 0x00]), 1_400_000_000),
-            ("MY_02_02_F3_0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x03, 0x10, 0x00]), 1_400_000_000),
-            ("MY_02_02_F0_1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x00, 0x10, 0x01]), 1_400_000_000),
-            ("MY_02_02_F1_1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01, 0x10, 0x01]), 1_400_000_000),
-            ("MY_02_03_F0_0", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x00, 0x10, 0x00]), 1_400_000_000),
-            ("MY_02_03_F1_0", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x10, 0x00]), 1_400_000_000),
-            ("MY_02_04_F0_0", buildMoYoungPacket(service: 0x02, cmd: 0x04, payload: [0x08, 0x00, 0x10, 0x00]), 1_400_000_000),
-            ("MY_01_02_F4", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x04]), 1_800_000_000)
+        // Uniquement Service 0x01 (aucun appel au service audio 0x02)
+        let aService01Steps: [(String, Data, UInt64)] = [
+            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 1_400_000_000),
+            ("MY_01_02_P1", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x01]), 1_400_000_000),
+            ("MY_01_02_P5", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x05]), 1_400_000_000),
+            ("MY_01_0A_V2", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x02]), 1_300_000_000),
+            ("MY_01_0B_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0B, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_0C_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0C, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_0D_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0D, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_0E_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0E, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_0F_V1", buildMoYoungPacket(service: 0x01, cmd: 0x0F, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_10_V1", buildMoYoungPacket(service: 0x01, cmd: 0x10, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_11_V1", buildMoYoungPacket(service: 0x01, cmd: 0x11, payload: [0x08, 0x01]), 1_300_000_000),
+            ("MY_01_12_V1", buildMoYoungPacket(service: 0x01, cmd: 0x12, payload: [0x08, 0x01]), 1_500_000_000)
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
-            for zStep in aCandidateSteps {
-                while self.bAiCaptureInProgress && !Task.isCancelled && self.bReceivingBleImage {
+            for zStep in aService01Steps {
+                while self.bCameraCaptureInProgress && !Task.isCancelled && self.bReceivingBleImage {
                     try? await Task.sleep(nanoseconds: 300_000_000)
                 }
                 if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
@@ -424,7 +428,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 19_000_000_000)
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -443,25 +447,23 @@ final class BV300VisionController: NSObject, ObservableObject {
     }
 
     private func decodeMoYoungErrorIfPresent(_ zChunk: Data) -> String? {
-        guard zChunk.count > 10,
+        guard zChunk.count > 6,
               zChunk[0] == 0x4D,
               zChunk[1] == 0x59,
               zChunk[4] == 0xFF,
               zChunk[5] == 0x00 else {
             return nil
         }
-        let zTextData = zChunk.dropFirst(10).filter { $0 != 0x00 }
-        return String(data: Data(zTextData), encoding: .utf8)
+        let aPrintable = zChunk.dropFirst(6).filter { $0 >= 0x20 && $0 <= 0x7E }
+        guard !aPrintable.isEmpty else { return nil }
+        return String(bytes: aPrintable, encoding: .ascii)
     }
 
     private func extractJpegPayloadFragment(from zChunk: Data, charUuid sCharUuid: String) -> Data {
-        if sCharUuid == "FE12", zChunk.count > 8, zChunk[0] == 0x4D, zChunk[1] == 0x59 {
-            let iDeclaredLen = Int(zChunk[2]) | (Int(zChunk[3]) << 8)
-            if iDeclaredLen > 0 && iDeclaredLen + 6 == zChunk.count {
-                return zChunk.dropFirst(6)
-            }
-            if iDeclaredLen > 2 && iDeclaredLen + 6 > zChunk.count {
-                return zChunk.dropFirst(6)
+        if zChunk.count > 6, zChunk[0] == 0x4D, zChunk[1] == 0x59 {
+            let zWithoutHeader = zChunk.dropFirst(6)
+            if !xBleImageBuffer.isEmpty || zWithoutHeader.range(of: Data([0xFF, 0xD8])) != nil {
+                return Data(zWithoutHeader)
             }
         }
         return zChunk
@@ -492,17 +494,17 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
         if sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
-            bAiCaptureInProgress = true
-            appendLog("Capture IA démarrée sur capteur (08 01) -> pause boucle")
-        } else if bAiCaptureInProgress && sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 00") {
-            bAiCaptureInProgress = false
-            appendLog("Capture IA terminée sur capteur (08 00)")
+            bCameraCaptureInProgress = true
+            appendLog("Capture capteur démarrée (08 01) -> pause boucle")
+        } else if bCameraCaptureInProgress && sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 00") {
+            bCameraCaptureInProgress = false
+            appendLog("Capture capteur terminée (08 00) -> stabilisation 600 ms")
         }
         if let sErrorText = decodeMoYoungErrorIfPresent(zChunk) {
-            appendLog("Erreur protocole [\(sCharUuid)] : \(sErrorText)")
-        } else if iResponseLogCount < 45 {
+            appendLog("Message [\(sCharUuid)] : \(sErrorText)")
+        } else if iResponseLogCount < 60 {
             iResponseLogCount += 1
-            let sSample = zChunk.prefix(32).map { String(format: "%02X", $0) }.joined(separator: " ")
+            let sSample = zChunk.prefix(36).map { String(format: "%02X", $0) }.joined(separator: " ")
             appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sSample)")
         }
         let zPayloadChunk = extractJpegPayloadFragment(from: zChunk, charUuid: sCharUuid)
@@ -522,7 +524,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             xProbeTask?.cancel()
             xTimeoutTask?.cancel()
             bReceivingBleImage = false
-            bAiCaptureInProgress = false
+            bCameraCaptureInProgress = false
             xBleImageBuffer.removeAll()
             if let zImage = UIImage(data: zCompleteJpeg), let zNormalizedJpeg = zImage.jpegData(compressionQuality: 0.82) {
                 sStatusMessage = "Analyse en cours..."
@@ -580,7 +582,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         xProbeTask?.cancel()
         xTimeoutTask?.cancel()
         bWaitingCameraIdle = false
-        bAiCaptureInProgress = false
+        bCameraCaptureInProgress = false
         bReceivingBleImage = false
         bIsBusy = false
         xBleImageBuffer.removeAll()
@@ -644,7 +646,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
         Task { @MainActor in
             bIsConnected = false
             bWaitingCameraIdle = false
-            bAiCaptureInProgress = false
+            bCameraCaptureInProgress = false
             xPeripheral = nil
             aWriteCharacteristics.removeAll()
             xPrimaryWriteCharacteristic = nil
