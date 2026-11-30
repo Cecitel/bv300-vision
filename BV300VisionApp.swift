@@ -47,69 +47,78 @@ struct BV300ShortcutsProvider: AppShortcutsProvider {
 struct ContentView: View {
     @ObservedObject var xController: BV300VisionController
     var body: some View {
-        VStack(spacing: 14) {
-            Text("Cécitel Vision BV300")
-                .font(.title2.bold())
-                .foregroundColor(.blue)
+        VStack(spacing: 18) {
+            Text("CÉCITEL VISION")
+                .font(.system(size: 30, weight: .heavy))
+                .foregroundColor(Color(red: 0.2, green: 0.85, blue: 1.0))
                 .accessibilityAddTraits(.isHeader)
             Text(xController.sStatusMessage)
-                .font(.body)
-                .foregroundColor(.white)
+                .font(.system(size: 24, weight: .bold))
+                .foregroundColor(.yellow)
                 .multilineTextAlignment(.center)
-                .padding()
+                .padding(16)
                 .frame(maxWidth: .infinity)
-                .background(Color(white: 0.12))
-                .cornerRadius(12)
+                .background(Color(white: 0.1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.yellow, lineWidth: 3)
+                )
+                .cornerRadius(14)
                 .accessibilityLabel("État : \(xController.sStatusMessage)")
             Button(action: {
                 xController.captureAndAnalyzeViaBle(bSpeakResultDirectly: true)
             }) {
-                Text("Analyser avec les lunettes")
-                    .font(.headline)
+                Text("ANALYSER MAINTENANT")
+                    .font(.system(size: 24, weight: .heavy))
                     .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .frame(maxWidth: .infinity, minHeight: 74)
+                    .background(xController.bIsConnected && !xController.bIsBusy ? Color(red: 0.0, green: 0.45, blue: 1.0) : Color(white: 0.25))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(Color(red: 0.4, green: 0.85, blue: 1.0), lineWidth: 3)
+                    )
+                    .cornerRadius(14)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
             .disabled(!xController.bIsConnected || xController.bIsBusy)
-            Toggle("Annoncer les trames bouton (réglage)", isOn: $xController.bAnnounceBlePackets)
-                .foregroundColor(.white)
-                .padding(.horizontal, 8)
+            Button(action: {
+                xController.startButtonCalibration()
+            }) {
+                Text(xController.bLearningButton ? "APPUYEZ SUR LE BOUTON..." : "ENREGISTRER LE BOUTON")
+                    .font(.system(size: 22, weight: .heavy))
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity, minHeight: 68)
+                    .background(xController.bLearningButton ? Color.green : Color.yellow)
+                    .cornerRadius(14)
+            }
+            .disabled(!xController.bIsConnected || xController.bIsBusy)
             if !xController.sLastDescription.isEmpty {
                 ScrollView {
                     Text(xController.sLastDescription)
-                        .font(.body)
+                        .font(.system(size: 24, weight: .bold))
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
+                        .padding(16)
                 }
-                .background(Color(white: 0.12))
-                .cornerRadius(12)
+                .background(Color(white: 0.1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color(red: 0.2, green: 0.85, blue: 1.0), lineWidth: 3)
+                )
+                .cornerRadius(14)
                 Button(action: {
                     xController.speakText(xController.sLastDescription)
                 }) {
-                    Text("Relire la description")
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 48)
+                    Text("RELIRE")
+                        .font(.system(size: 24, weight: .heavy))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 68)
+                        .background(Color(red: 0.2, green: 0.85, blue: 1.0))
+                        .cornerRadius(14)
                 }
-                .buttonStyle(.bordered)
-                .tint(.blue)
-            }
-            if !xController.sLastBleHexPacket.isEmpty {
-                Text("Dernière trame BLE : \(xController.sLastBleHexPacket)")
-                    .font(.caption.monospaced())
-                    .foregroundColor(.yellow)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !xController.sDiscoveredGattSummary.isEmpty {
-                Text(xController.sDiscoveredGattSummary)
-                    .font(.caption2.monospaced())
-                    .foregroundColor(.gray)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Spacer()
         }
-        .padding()
+        .padding(16)
         .background(Color.black.ignoresSafeArea())
     }
 }
@@ -119,9 +128,8 @@ final class BV300VisionController: NSObject, ObservableObject {
     static let xShared = BV300VisionController()
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
     private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
+    private let sSavedTriggerKey: String = "bv300_saved_button_trigger"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
-    // Inscrire ici la suite hexadécimale exacte relevée lors de l'appui bouton (ex: "BC 02 01 00")
-    private let sButtonTriggerHex: String = ""
     private let aPreferredWriteUuids: [CBUUID] = [
         CBUUID(string: "DE5BF72A-D711-4E47-AF26-65E3012A5DC7"),
         CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"),
@@ -129,11 +137,9 @@ final class BV300VisionController: NSObject, ObservableObject {
     ]
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
-    @Published var bAnnounceBlePackets: Bool = false
-    @Published var sStatusMessage: String = "Initialisation Bluetooth..."
+    @Published var bLearningButton: Bool = false
+    @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sLastDescription: String = ""
-    @Published var sLastBleHexPacket: String = ""
-    @Published var sDiscoveredGattSummary: String = ""
     private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
     private var xWriteCharacteristic: CBCharacteristic?
@@ -161,7 +167,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             try zAudioSession.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP, .duckOthers])
             try zAudioSession.setActive(true)
         } catch {
-            sStatusMessage = "Erreur audio : \(error.localizedDescription)"
+            sStatusMessage = "Erreur audio."
         }
     }
 
@@ -185,9 +191,16 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     func startBluetooth() {
         if xCentralManager.state == .poweredOn && xPeripheral == nil {
-            sStatusMessage = "Recherche des lunettes BV300..."
+            sStatusMessage = "Recherche des lunettes..."
             xCentralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         }
+    }
+
+    func startButtonCalibration() {
+        guard bIsConnected, !bIsBusy else { return }
+        bLearningButton = true
+        sStatusMessage = "Appuyez sur le bouton des lunettes."
+        speakText("Appuyez sur le bouton des lunettes.")
     }
 
     func runCaptureForSiriIntent() async -> String {
@@ -198,7 +211,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             startBluetooth()
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if !bIsConnected {
-                return "Les lunettes BV300 ne sont pas connectées."
+                return "Les lunettes ne sont pas connectées."
             }
         }
         return await withCheckedContinuation { zContinuation in
@@ -210,14 +223,15 @@ final class BV300VisionController: NSObject, ObservableObject {
     func captureAndAnalyzeViaBle(bSpeakResultDirectly: Bool, bAlreadyAnnounced: Bool = false) {
         guard bIsConnected, !bIsBusy else { return }
         guard let zPeripheral = xPeripheral, let zCharacteristic = xWriteCharacteristic else {
-            finishCurrentCycle(with: "Canal Bluetooth des lunettes indisponible.")
+            finishCurrentCycle(with: "Lunettes indisponibles.")
             return
         }
+        bLearningButton = false
         bIsBusy = true
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
         xBleImageBuffer.removeAll()
         bReceivingBleImage = true
-        sStatusMessage = "Capture photo Bluetooth en cours..."
+        sStatusMessage = "Prise de photo..."
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
@@ -228,21 +242,23 @@ final class BV300VisionController: NSObject, ObservableObject {
         xTimeoutTask = Task {
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
-                self.finishCurrentCycle(with: "Délai dépassé pour la réception de la photo.")
+                self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
             }
         }
     }
 
     private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
-        if !bReceivingBleImage || zChunk.count <= 20 {
+        if !bReceivingBleImage && zChunk.count <= 20 {
             let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
-            let sFormattedPacket = "[\(sCharUuid)] \(sHex)"
-            sLastBleHexPacket = sFormattedPacket
-            if !bReceivingBleImage && bAnnounceBlePackets {
-                speakText("Trame : \(sHex)")
+            let sSignature = "\(sCharUuid):\(sHex)"
+            if bLearningButton {
+                UserDefaults.standard.set(sSignature, forKey: sSavedTriggerKey)
+                bLearningButton = false
+                sStatusMessage = "Bouton enregistré."
+                speakText("Bouton enregistré.")
+                return
             }
-            let sNormalizedTrigger = sButtonTriggerHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if !bReceivingBleImage && !bIsBusy && !sNormalizedTrigger.isEmpty && (sHex == sNormalizedTrigger || sFormattedPacket.uppercased() == sNormalizedTrigger) {
+            if !bIsBusy, let sSavedSignature = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSavedSignature.isEmpty, sSignature == sSavedSignature {
                 playImmediateTriggerFeedback()
                 captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
                 return
@@ -265,19 +281,19 @@ final class BV300VisionController: NSObject, ObservableObject {
             bReceivingBleImage = false
             xBleImageBuffer.removeAll()
             if let zImage = UIImage(data: zCompleteJpeg), let zNormalizedJpeg = zImage.jpegData(compressionQuality: 0.82) {
-                sStatusMessage = "Image \(Int(zImage.size.width))x\(Int(zImage.size.height)) reçue. Envoi..."
+                sStatusMessage = "Analyse en cours..."
                 Task {
                     await uploadPhotoAndFinish(zJpegData: zNormalizedJpeg)
                 }
             } else {
-                finishCurrentCycle(with: "Image Bluetooth illisible.")
+                finishCurrentCycle(with: "Photo illisible.")
             }
         }
     }
 
     private func uploadPhotoAndFinish(zJpegData: Data) async {
         guard let zUrl = URL(string: sServerUrl) else {
-            finishCurrentCycle(with: "Adresse du serveur invalide.")
+            finishCurrentCycle(with: "Adresse serveur invalide.")
             return
         }
         let sBoundary = "Boundary-\(UUID().uuidString)"
@@ -305,7 +321,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 sLastDescription = sDescription
                 finishCurrentCycle(with: sDescription)
             } else {
-                finishCurrentCycle(with: "Erreur lors de l'analyse sur le serveur.")
+                finishCurrentCycle(with: "Erreur d'analyse serveur.")
             }
         } catch {
             finishCurrentCycle(with: "Erreur de connexion Internet.")
@@ -346,7 +362,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                 startBluetooth()
             } else if central.state == .poweredOff {
                 bIsConnected = false
-                sStatusMessage = "Bluetooth désactivé sur l'iPhone."
+                sStatusMessage = "Bluetooth désactivé."
             }
         }
     }
@@ -374,12 +390,12 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
             bIsConnected = false
+            bLearningButton = false
             xPeripheral = nil
             xWriteCharacteristic = nil
             aNotifyCharacteristics.removeAll()
-            sDiscoveredGattSummary = ""
             if bReceivingBleImage {
-                finishCurrentCycle(with: "Connexion Bluetooth perdue avec les lunettes.")
+                finishCurrentCycle(with: "Lunettes déconnectées.")
             }
             startBluetooth()
         }
@@ -408,12 +424,9 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                     }
                 }
             }
-            let sWriteId = xWriteCharacteristic?.uuid.uuidString ?? "aucun"
-            let sNotifyList = aNotifyCharacteristics.map { $0.uuid.uuidString }.joined(separator: ", ")
-            sDiscoveredGattSummary = "Écriture : \(sWriteId) | Écoute : \(sNotifyList)"
             if xWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
                 bIsConnected = true
-                sStatusMessage = "Lunettes BV300 connectées."
+                sStatusMessage = "Lunettes connectées."
             }
         }
     }
