@@ -443,7 +443,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 return
             }
             appendLog("Événement [\(sCharUuid)] : \(sHex)")
-            if sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
+            if sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
                 scheduleCaptureAfterCameraReady()
                 return
             }
