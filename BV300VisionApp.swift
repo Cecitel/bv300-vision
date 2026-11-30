@@ -2,7 +2,6 @@ import SwiftUI
 import CoreBluetooth
 import AVFoundation
 import AudioToolbox
-import MediaPlayer
 import UIKit
 import AppIntents
 
@@ -72,26 +71,12 @@ struct ContentView: View {
                     )
                     .cornerRadius(12)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("SIGNAUX UNIQUES DÉTECTÉS (\(xController.aUniqueSignalKeys.count))")
-                        .font(.system(size: 20, weight: .heavy))
-                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    if xController.aUniqueSignalKeys.isEmpty {
-                        Text("Aucun signal reçu pour le moment.")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.white)
-                    } else {
-                        ForEach(xController.aUniqueSignalKeys, id: \.self) { sKey in
-                            let iCount = xController.dUniqueSignals[sKey] ?? 1
-                            Text("\(sKey)  (\(iCount) fois)")
-                                .font(.system(size: 18, weight: .heavy, design: .monospaced))
-                                .foregroundColor(iCount <= 3 ? .yellow : Color(red: 0.2, green: 0.85, blue: 1.0))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .padding(.top, 4)
+                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
+                    Text("Bouton droit : \(xController.sButtonModeLabel)")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.yellow)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -119,7 +104,7 @@ struct ContentView: View {
                 Button(action: {
                     xController.startButtonCalibration()
                 }) {
-                    Text(xController.bLearningButton ? "APPUYEZ SUR LE BOUTON..." : "ENREGISTRER LE BOUTON")
+                    Text(xController.bLearningButton ? "APPUYEZ SUR LE BOUTON..." : "ENREGISTRER AUTRE BOUTON")
                         .font(.system(size: 20, weight: .heavy))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 60)
@@ -159,20 +144,6 @@ struct ContentView: View {
                         .background(Color.orange)
                         .cornerRadius(12)
                 }
-                Button(action: {
-                    xController.shareLogFile()
-                }) {
-                    Text("PARTAGER LE FICHIER LOG")
-                        .font(.system(size: 20, weight: .heavy))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 58)
-                        .background(Color(red: 0.45, green: 0.2, blue: 0.85))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(Color(red: 0.7, green: 0.5, blue: 1.0), lineWidth: 2)
-                        )
-                        .cornerRadius(12)
-                }
                 if !xController.sLastDescription.isEmpty {
                     Text(xController.sLastDescription)
                         .font(.system(size: 22, weight: .bold))
@@ -197,7 +168,7 @@ struct ContentView: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(xController.bFreezeDisplay ? "LOGS CHRONOLOGIQUES (ÉCRAN FIGÉ)" : "LOGS CHRONOLOGIQUES EN DIRECT")
+                    Text(xController.bFreezeDisplay ? "LOGS (ÉCRAN FIGÉ)" : "LOGS EN DIRECT")
                         .font(.system(size: 18, weight: .heavy))
                         .foregroundColor(.orange)
                     ForEach(xController.aVisibleLogs) { zItem in
@@ -227,13 +198,8 @@ final class BV300VisionController: NSObject, ObservableObject {
     static let xShared = BV300VisionController()
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
     private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
-    private let sSavedTriggerKey: String = "bv300_saved_button_trigger"
+    private let sSavedTriggerKey: String = "bv300_saved_button_trigger_v2"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
-    private let aPreferredWriteUuids: [CBUUID] = [
-        CBUUID(string: "DE5BF72A-D711-4E47-AF26-65E3012A5DC7"),
-        CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"),
-        CBUUID(string: "FFF2")
-    ]
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
     @Published var bLearningButton: Bool = false
@@ -241,34 +207,37 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
+    @Published var sButtonModeLabel: String = "Actif (FE10 MoYoung)"
     @Published var sLastDescription: String = ""
-    @Published var aUniqueSignalKeys: [String] = []
-    @Published var dUniqueSignals: [String: Int] = [:]
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
     private let xLogFileUrl: URL
     private let xTimeFormatter: DateFormatter
     private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
-    private var xWriteCharacteristic: CBCharacteristic?
+    private var aWriteCharacteristics: [CBCharacteristic] = []
+    private var xPrimaryWriteCharacteristic: CBCharacteristic?
     private var aNotifyCharacteristics: [CBCharacteristic] = []
     private let xSpeechSynthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer()
-    private var xVolumeObservation: NSKeyValueObservation?
     private var xBleImageBuffer: Data = Data()
     private var bReceivingBleImage: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
+    private var iLargeChunkLogCount: Int = 0
+    private var xProbeTask: Task<Void, Never>?
     private var xTimeoutTask: Task<Void, Never>?
     private var xIntentContinuation: CheckedContinuation<String, Never>?
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v2.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
+        if let sSaved = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSaved.isEmpty {
+            sButtonModeLabel = "Personnalisé (\(String(sSaved.prefix(18))))"
+        }
         loadExistingLogFile()
         configureAudioSessionForGlasses()
-        setupHardwareButtonObservers()
         xCentralManager = CBCentralManager(
             delegate: self,
             queue: .main,
@@ -319,75 +288,26 @@ final class BV300VisionController: NSObject, ObservableObject {
         try? "".write(to: xLogFileUrl, atomically: true, encoding: .utf8)
         aAllLogsBuffer.removeAll()
         aVisibleLogs.removeAll()
-        aUniqueSignalKeys.removeAll()
-        dUniqueSignals.removeAll()
         iTotalLogLines = 0
         sStatusMessage = "Logs effacés."
         appendLog("--- NOUVELLE SESSION DE LOGS ---")
     }
 
-    private func buildCompleteReportText() -> String {
-        let sSaved = UserDefaults.standard.string(forKey: sSavedTriggerKey) ?? "aucun"
-        var aHeaderLines: [String] = [
-            "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===",
-            "État : \(sStatusMessage)",
-            "Bouton enregistré : \(sSaved)",
-            "\(sGattSummary)",
-            "--- SIGNAUX UNIQUES DÉTECTÉS ---"
-        ]
-        for sKey in aUniqueSignalKeys {
-            let iCount = dUniqueSignals[sKey] ?? 1
-            aHeaderLines.append("\(sKey) -> \(iCount) fois")
-        }
-        aHeaderLines.append("--- JOURNAL CHRONOLOGIQUE COMPLET ---")
-        let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
-        return aHeaderLines.joined(separator: "\n") + "\n" + sDiskLogs
-    }
-
     func copyAllLogsToClipboard() {
-        UIPasteboard.general.string = buildCompleteReportText()
-        sStatusMessage = "Tous les logs copiés."
-        speakText("Tous les logs copiés.")
-    }
-
-    func shareLogFile() {
-        let sFullText = buildCompleteReportText()
-        try? sFullText.write(to: xLogFileUrl, atomically: true, encoding: .utf8)
-        let zActivityVC = UIActivityViewController(activityItems: [xLogFileUrl], applicationActivities: nil)
-        guard let zWindowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-              let zRootVC = zWindowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? zWindowScene.windows.first?.rootViewController else {
-            copyAllLogsToClipboard()
-            return
-        }
-        var zTopVC = zRootVC
-        while let zPresented = zTopVC.presentedViewController {
-            zTopVC = zPresented
-        }
-        if let zPopover = zActivityVC.popoverPresentationController {
-            zPopover.sourceView = zTopVC.view
-            zPopover.sourceRect = CGRect(x: zTopVC.view.bounds.midX, y: zTopVC.view.bounds.midY, width: 0, height: 0)
-            zPopover.permittedArrowDirections = []
-        }
-        zTopVC.present(zActivityVC, animated: true)
+        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n--- JOURNAL ---\n"
+        let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
+        UIPasteboard.general.string = sHeader + sDiskLogs
+        sStatusMessage = "Logs copiés."
+        speakText("Logs copiés.")
     }
 
     private func configureAudioSessionForGlasses() {
         let zAudioSession = AVAudioSession.sharedInstance()
         do {
-            try zAudioSession.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP, .duckOthers])
+            try zAudioSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try zAudioSession.setActive(true)
         } catch {
             appendLog("Erreur audio : \(error.localizedDescription)")
-        }
-    }
-
-    private func setupHardwareButtonObservers() {
-        xVolumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.old, .new]) { [weak self] _, zChange in
-            guard let zNew = zChange.newValue, let zOld = zChange.oldValue, zNew != zOld else { return }
-            let sDirection = zNew > zOld ? "VOLUME_HAUT" : "VOLUME_BAS"
-            Task { @MainActor in
-                self?.handleDiscreteSignal(sSource: "HID", sCode: sDirection)
-            }
         }
     }
 
@@ -421,7 +341,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         guard bIsConnected, !bIsBusy else { return }
         bLearningButton = true
         sStatusMessage = "Appuyez sur le bouton des lunettes."
-        appendLog("Mode enregistrement bouton activé")
+        appendLog("Attente appui bouton...")
         speakText("Appuyez sur le bouton des lunettes.")
     }
 
@@ -442,28 +362,53 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
+    private func writeBytes(_ aBytes: [UInt8], to zChar: CBCharacteristic, label sLabel: String) {
+        guard let zPeripheral = xPeripheral else { return }
+        let sHex = aBytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        appendLog("Envoi [\(zChar.uuid.uuidString)] (\(sLabel)) : \(sHex)")
+        let zData = Data(aBytes)
+        let zWriteType: CBCharacteristicWriteType = zChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        zPeripheral.writeValue(zData, for: zChar, type: zWriteType)
+    }
+
     func captureAndAnalyzeViaBle(bSpeakResultDirectly: Bool, bAlreadyAnnounced: Bool = false) {
         guard bIsConnected, !bIsBusy else { return }
-        guard let zPeripheral = xPeripheral, let zCharacteristic = xWriteCharacteristic else {
-            finishCurrentCycle(with: "Lunettes indisponibles.")
+        guard let zTargetChar = xPrimaryWriteCharacteristic else {
+            finishCurrentCycle(with: "Canal écriture introuvable.")
             return
         }
         bLearningButton = false
         bIsBusy = true
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
         xBleImageBuffer.removeAll()
+        iLargeChunkLogCount = 0
         bReceivingBleImage = true
         sStatusMessage = "Prise de photo..."
-        appendLog("Envoi commande photo -> \(zCharacteristic.uuid.uuidString)")
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        let zCommandData = Data([0xBC, 0x06, 0x01, 0x00])
-        let zWriteType: CBCharacteristicWriteType = zCharacteristic.properties.contains(.write) ? .withResponse : .withoutResponse
-        zPeripheral.writeValue(zCommandData, for: zCharacteristic, type: zWriteType)
+        // Séquence MoYoung (4D 59) : teste les opcodes photo IA / capture sur le canal FE11
+        let aCandidateCommands: [(String, [UInt8])] = [
+            ("MY_01_02_AI", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x02, 0x08, 0x01]),
+            ("MY_01_03_SNAP", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x03, 0x08, 0x01]),
+            ("MY_01_05_IMG", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x05, 0x08, 0x01]),
+            ("MY_01_06_REQ", [0x4D, 0x59, 0x04, 0x00, 0x01, 0x06, 0x08, 0x01])
+        ]
+        xProbeTask?.cancel()
+        xProbeTask = Task {
+            for (iIndex, zCmd) in aCandidateCommands.enumerated() {
+                if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
+                    break
+                }
+                self.writeBytes(zCmd.1, to: zTargetChar, label: zCmd.0)
+                if iIndex < aCandidateCommands.count - 1 {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                }
+            }
+        }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 14_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -471,46 +416,68 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
-    private func handleDiscreteSignal(sSource: String, sCode: String) {
-        let sSignature = "\(sSource):\(sCode)"
-        let sDisplayKey = "[\(sSource)] \(sCode)"
-        if dUniqueSignals[sDisplayKey] == nil {
-            aUniqueSignalKeys.append(sDisplayKey)
-            dUniqueSignals[sDisplayKey] = 1
-        } else {
-            dUniqueSignals[sDisplayKey] = (dUniqueSignals[sDisplayKey] ?? 0) + 1
+    private func isBatteryTelemetryPacket(sSource: String, sHex: String) -> Bool {
+        if sSource == "2A19" {
+            return true
         }
-        appendLog("Signal \(sDisplayKey)")
+        if sSource == "FE10" && sHex.hasPrefix("4D 59 0D 00 01 01") {
+            return true
+        }
+        return false
+    }
+
+    private func handleDiscreteSignal(sSource: String, sHex: String) {
+        if isBatteryTelemetryPacket(sSource: sSource, sHex: sHex) {
+            return
+        }
+        let sSignature = "\(sSource):\(sHex)"
+        appendLog("Événement [\(sSource)] : \(sHex)")
         if bLearningButton {
             UserDefaults.standard.set(sSignature, forKey: sSavedTriggerKey)
             bLearningButton = false
+            sButtonModeLabel = "Personnalisé (\(String(sSignature.prefix(18))))"
             sStatusMessage = "Bouton enregistré."
             appendLog("Bouton mémorisé -> \(sSignature)")
             speakText("Bouton enregistré.")
             return
         }
-        if !bIsBusy, let sSavedSignature = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSavedSignature.isEmpty, sSignature == sSavedSignature {
-            playImmediateTriggerFeedback()
-            captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+        if !bIsBusy {
+            if let sSavedSignature = UserDefaults.standard.string(forKey: sSavedTriggerKey), !sSavedSignature.isEmpty {
+                if sSignature == sSavedSignature {
+                    playImmediateTriggerFeedback()
+                    captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+                }
+                return
+            }
+            // Détection native de l'appui court bouton droit BV300 (FE10 4D 59 1A 00 01 09 08 01...)
+            if sSource == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
+                appendLog("Appui bouton droit BV300 détecté")
+                playImmediateTriggerFeedback()
+                captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+            }
         }
     }
 
     private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
         if !bReceivingBleImage {
             let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
-            handleDiscreteSignal(sSource: sCharUuid, sCode: sHex)
+            handleDiscreteSignal(sSource: sCharUuid, sHex: sHex)
             return
         }
-        if zChunk.count <= 24 {
+        if zChunk.count <= 32 {
             let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
-            appendLog("Réponse BLE [\(sCharUuid)] (\(zChunk.count) o) : \(sHex)")
+            appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sHex)")
+        } else if iLargeChunkLogCount < 6 {
+            iLargeChunkLogCount += 1
+            let sPrefixHex = zChunk.prefix(20).map { String(format: "%02X", $0) }.joined(separator: " ")
+            appendLog("Flux [\(sCharUuid)] (\(zChunk.count) o) : \(sPrefixHex)...")
         }
         let zSoiMarker = Data([0xFF, 0xD8])
         let zEoiMarker = Data([0xFF, 0xD9])
         if xBleImageBuffer.isEmpty {
             if let zSoiRange = zChunk.range(of: zSoiMarker) {
                 xBleImageBuffer.append(zChunk.subdata(in: zSoiRange.lowerBound..<zChunk.endIndex))
-                appendLog("Début JPEG détecté (\(zChunk.count) o)")
+                appendLog("Début JPEG détecté sur [\(sCharUuid)]")
             }
             return
         } else {
@@ -518,6 +485,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         if xBleImageBuffer.count > 1024, let zEoiRange = xBleImageBuffer.range(of: zEoiMarker, options: .backwards) {
             let zCompleteJpeg = xBleImageBuffer.subdata(in: 0..<zEoiRange.upperBound)
+            xProbeTask?.cancel()
             xTimeoutTask?.cancel()
             bReceivingBleImage = false
             xBleImageBuffer.removeAll()
@@ -573,6 +541,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     }
 
     private func finishCurrentCycle(with sMessage: String) {
+        xProbeTask?.cancel()
         xTimeoutTask?.cancel()
         bReceivingBleImage = false
         bIsBusy = false
@@ -638,7 +607,8 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             bIsConnected = false
             bLearningButton = false
             xPeripheral = nil
-            xWriteCharacteristic = nil
+            aWriteCharacteristics.removeAll()
+            xPrimaryWriteCharacteristic = nil
             aNotifyCharacteristics.removeAll()
             sGattSummary = "Canaux : déconnecté"
             appendLog("Lunettes déconnectées")
@@ -660,10 +630,15 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
         guard let aCharacteristics = service.characteristics else { return }
         Task { @MainActor in
             for zChar in aCharacteristics {
-                if aPreferredWriteUuids.contains(zChar.uuid) {
-                    xWriteCharacteristic = zChar
-                } else if xWriteCharacteristic == nil && (zChar.properties.contains(.write) || zChar.properties.contains(.writeWithoutResponse)) {
-                    xWriteCharacteristic = zChar
+                if zChar.properties.contains(.write) || zChar.properties.contains(.writeWithoutResponse) {
+                    if !aWriteCharacteristics.contains(where: { $0.uuid == zChar.uuid }) {
+                        aWriteCharacteristics.append(zChar)
+                    }
+                    if zChar.uuid.uuidString.hasPrefix("FE1") {
+                        xPrimaryWriteCharacteristic = zChar
+                    } else if xPrimaryWriteCharacteristic == nil {
+                        xPrimaryWriteCharacteristic = zChar
+                    }
                 }
                 if zChar.properties.contains(.notify) || zChar.properties.contains(.indicate) {
                     if !aNotifyCharacteristics.contains(where: { $0.uuid == zChar.uuid }) {
@@ -672,13 +647,14 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                     }
                 }
             }
-            let sWriteShort = String((xWriteCharacteristic?.uuid.uuidString ?? "AUCUN").prefix(8))
-            let sNotifyShorts = aNotifyCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
-            sGattSummary = "Écriture: \(sWriteShort) | Écoute: \(sNotifyShorts)"
-            if xWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
+            let sActiveWrite = String((xPrimaryWriteCharacteristic?.uuid.uuidString ?? "AUCUN").prefix(8))
+            let sAllWrites = aWriteCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+            let sAllNotifies = aNotifyCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+            sGattSummary = "Actif: \(sActiveWrite) | Écr: \(sAllWrites) | Écoute: \(sAllNotifies)"
+            if xPrimaryWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
                 bIsConnected = true
                 sStatusMessage = "Lunettes connectées."
-                appendLog("Prêt (\(sGattSummary))")
+                appendLog("Prêt -> \(sGattSummary)")
             }
         }
     }
