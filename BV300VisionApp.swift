@@ -209,6 +209,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var xBleImageBuffer: Data = Data()
     private var bReceivingBleImage: Bool = false
     private var bWaitingCameraIdle: Bool = false
+    private var bAiCaptureInProgress: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
     private var iResponseLogCount: Int = 0
     private var xCameraIdleFallbackTask: Task<Void, Never>?
@@ -218,7 +219,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v5.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v6.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -370,7 +371,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         playImmediateTriggerFeedback()
         xCameraIdleFallbackTask?.cancel()
         xCameraIdleFallbackTask = Task {
-            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
             if !Task.isCancelled && self.bWaitingCameraIdle {
                 self.bWaitingCameraIdle = false
                 self.appendLog("Délai capteur écoulé -> lancement transfert BLE")
@@ -386,6 +387,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
         bWaitingCameraIdle = false
+        bAiCaptureInProgress = false
         xCameraIdleFallbackTask?.cancel()
         bIsBusy = true
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
@@ -396,18 +398,23 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             playImmediateTriggerFeedback()
         }
-        // Aucune commande 02 01 08 01 (enregistrement vidéo/audio) n'est envoyée.
-        // Délai de 4,5s après MY_01_02_AI2 pour laisser au capteur le temps de capturer et transmettre le JPEG.
         let aCandidateSteps: [(String, Data, UInt64)] = [
-            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 4_500_000_000),
-            ("MY_01_02_AI2_BLE", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02, 0x10, 0x01]), 4_000_000_000),
-            ("MY_01_0A_QUERY", buildMoYoungPacket(service: 0x01, cmd: 0x0A, payload: [0x08, 0x01]), 2_500_000_000),
-            ("MY_02_02_PULL1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01, 0x10, 0x00]), 2_500_000_000),
-            ("MY_02_02_PULL0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x00, 0x10, 0x00]), 2_500_000_000)
+            ("MY_01_02_AI2", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x02]), 3_500_000_000),
+            ("MY_02_02_F2_0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x02, 0x10, 0x00]), 1_400_000_000),
+            ("MY_02_02_F3_0", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x03, 0x10, 0x00]), 1_400_000_000),
+            ("MY_02_02_F0_1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x00, 0x10, 0x01]), 1_400_000_000),
+            ("MY_02_02_F1_1", buildMoYoungPacket(service: 0x02, cmd: 0x02, payload: [0x08, 0x01, 0x10, 0x01]), 1_400_000_000),
+            ("MY_02_03_F0_0", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x00, 0x10, 0x00]), 1_400_000_000),
+            ("MY_02_03_F1_0", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x10, 0x00]), 1_400_000_000),
+            ("MY_02_04_F0_0", buildMoYoungPacket(service: 0x02, cmd: 0x04, payload: [0x08, 0x00, 0x10, 0x00]), 1_400_000_000),
+            ("MY_01_02_F4", buildMoYoungPacket(service: 0x01, cmd: 0x02, payload: [0x08, 0x04]), 1_800_000_000)
         ]
         xProbeTask?.cancel()
         xProbeTask = Task {
             for zStep in aCandidateSteps {
+                while self.bAiCaptureInProgress && !Task.isCancelled && self.bReceivingBleImage {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
                 if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
                     break
                 }
@@ -417,7 +424,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 17_000_000_000)
+            try? await Task.sleep(nanoseconds: 19_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -474,16 +481,28 @@ final class BV300VisionController: NSObject, ObservableObject {
             if bWaitingCameraIdle && sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 00") {
                 bWaitingCameraIdle = false
                 xCameraIdleFallbackTask?.cancel()
-                appendLog("Capteur libre (08 00) -> envoi commande transfert BLE")
-                captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+                appendLog("Capteur libre (08 00) -> stabilisation 600 ms...")
+                Task {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    if !self.bIsBusy {
+                        self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+                    }
+                }
             }
             return
         }
+        if sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 01") {
+            bAiCaptureInProgress = true
+            appendLog("Capture IA démarrée sur capteur (08 01) -> pause boucle")
+        } else if bAiCaptureInProgress && sCharUuid == "FE10" && sHex.hasPrefix("4D 59 1A 00 01 09 08 00") {
+            bAiCaptureInProgress = false
+            appendLog("Capture IA terminée sur capteur (08 00)")
+        }
         if let sErrorText = decodeMoYoungErrorIfPresent(zChunk) {
             appendLog("Erreur protocole [\(sCharUuid)] : \(sErrorText)")
-        } else if iResponseLogCount < 25 {
+        } else if iResponseLogCount < 45 {
             iResponseLogCount += 1
-            let sSample = zChunk.prefix(28).map { String(format: "%02X", $0) }.joined(separator: " ")
+            let sSample = zChunk.prefix(32).map { String(format: "%02X", $0) }.joined(separator: " ")
             appendLog("Réponse [\(sCharUuid)] (\(zChunk.count) o) : \(sSample)")
         }
         let zPayloadChunk = extractJpegPayloadFragment(from: zChunk, charUuid: sCharUuid)
@@ -503,6 +522,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             xProbeTask?.cancel()
             xTimeoutTask?.cancel()
             bReceivingBleImage = false
+            bAiCaptureInProgress = false
             xBleImageBuffer.removeAll()
             if let zImage = UIImage(data: zCompleteJpeg), let zNormalizedJpeg = zImage.jpegData(compressionQuality: 0.82) {
                 sStatusMessage = "Analyse en cours..."
@@ -560,6 +580,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         xProbeTask?.cancel()
         xTimeoutTask?.cancel()
         bWaitingCameraIdle = false
+        bAiCaptureInProgress = false
         bReceivingBleImage = false
         bIsBusy = false
         xBleImageBuffer.removeAll()
@@ -623,6 +644,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
         Task { @MainActor in
             bIsConnected = false
             bWaitingCameraIdle = false
+            bAiCaptureInProgress = false
             xPeripheral = nil
             aWriteCharacteristics.removeAll()
             xPrimaryWriteCharacteristic = nil
