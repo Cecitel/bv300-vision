@@ -1,0 +1,45 @@
+name: Compiler BV300Vision IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Récupérer les sources
+        uses: actions/checkout@v4
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Générer le projet Xcode
+        run: xcodegen generate
+
+      - name: Compiler l'application sans signature Apple
+        run: |
+          xcodebuild \
+            -project BV300Vision.xcodeproj \
+            -scheme BV300Vision \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Empaqueter en fichier .ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/BV300Vision.app Payload/
+          zip -r BV300Vision.ipa Payload
+
+      - name: Publier BV300Vision.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: BV300Vision-ipa
+          path: BV300Vision.ipa
