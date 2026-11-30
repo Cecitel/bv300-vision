@@ -45,6 +45,11 @@ struct BV300ShortcutsProvider: AppShortcutsProvider {
     }
 }
 
+struct LogLineItem: Identifiable, Hashable {
+    let id = UUID()
+    let sText: String
+}
+
 struct ContentView: View {
     @ObservedObject var xController: BV300VisionController
     var body: some View {
@@ -67,22 +72,33 @@ struct ContentView: View {
                     )
                     .cornerRadius(12)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Signaux reçus : \(xController.iSignalCount)")
-                        .font(.system(size: 22, weight: .heavy))
-                        .foregroundColor(xController.iSignalCount > 0 ? Color(red: 0.2, green: 1.0, blue: 0.4) : .yellow)
-                    Text("Dernier : \(xController.sLastSignalDisplay)")
-                        .font(.system(size: 19, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color(red: 0.2, green: 0.85, blue: 1.0))
+                    Text("SIGNAUX UNIQUES DÉTECTÉS (\(xController.aUniqueSignalKeys.count))")
+                        .font(.system(size: 20, weight: .heavy))
+                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
+                    if xController.aUniqueSignalKeys.isEmpty {
+                        Text("Aucun signal reçu pour le moment.")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+                    } else {
+                        ForEach(xController.aUniqueSignalKeys, id: \.self) { sKey in
+                            let iCount = xController.dUniqueSignals[sKey] ?? 1
+                            Text("\(sKey)  (\(iCount) fois)")
+                                .font(.system(size: 18, weight: .heavy, design: .monospaced))
+                                .foregroundColor(iCount <= 3 ? .yellow : Color(red: 0.2, green: 0.85, blue: 1.0))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
+                        .padding(.top, 4)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(white: 0.08))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
-                        .stroke(xController.iSignalCount > 0 ? Color(red: 0.2, green: 1.0, blue: 0.4) : Color(white: 0.4), lineWidth: 3)
+                        .stroke(Color(red: 0.2, green: 1.0, blue: 0.4), lineWidth: 3)
                 )
                 .cornerRadius(12)
                 Button(action: {
@@ -91,7 +107,7 @@ struct ContentView: View {
                     Text("ANALYSER MAINTENANT")
                         .font(.system(size: 22, weight: .heavy))
                         .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 66)
+                        .frame(maxWidth: .infinity, minHeight: 64)
                         .background(xController.bIsConnected && !xController.bIsBusy ? Color(red: 0.0, green: 0.45, blue: 1.0) : Color(white: 0.25))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
@@ -106,19 +122,55 @@ struct ContentView: View {
                     Text(xController.bLearningButton ? "APPUYEZ SUR LE BOUTON..." : "ENREGISTRER LE BOUTON")
                         .font(.system(size: 20, weight: .heavy))
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 62)
+                        .frame(maxWidth: .infinity, minHeight: 60)
                         .background(xController.bLearningButton ? Color(red: 0.2, green: 1.0, blue: 0.4) : Color.yellow)
                         .cornerRadius(12)
                 }
                 .disabled(!xController.bIsConnected || xController.bIsBusy)
+                HStack(spacing: 10) {
+                    Button(action: {
+                        xController.toggleFreezeDisplay()
+                    }) {
+                        Text(xController.bFreezeDisplay ? "REPRENDRE" : "FIGER ÉCRAN")
+                            .font(.system(size: 18, weight: .heavy))
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity, minHeight: 58)
+                            .background(xController.bFreezeDisplay ? Color(red: 0.2, green: 1.0, blue: 0.4) : Color(red: 0.2, green: 0.85, blue: 1.0))
+                            .cornerRadius(12)
+                    }
+                    Button(action: {
+                        xController.clearLogs()
+                    }) {
+                        Text("EFFACER LOGS")
+                            .font(.system(size: 18, weight: .heavy))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, minHeight: 58)
+                            .background(Color.red)
+                            .cornerRadius(12)
+                    }
+                }
                 Button(action: {
-                    xController.copyDiagnosticReport()
+                    xController.copyAllLogsToClipboard()
                 }) {
-                    Text("COPIER LE DIAGNOSTIC")
+                    Text("COPIER TOUS LES LOGS (\(xController.iTotalLogLines))")
                         .font(.system(size: 20, weight: .heavy))
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 58)
+                        .frame(maxWidth: .infinity, minHeight: 60)
                         .background(Color.orange)
+                        .cornerRadius(12)
+                }
+                Button(action: {
+                    xController.shareLogFile()
+                }) {
+                    Text("PARTAGER LE FICHIER LOG")
+                        .font(.system(size: 20, weight: .heavy))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 58)
+                        .background(Color(red: 0.45, green: 0.2, blue: 0.85))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color(red: 0.7, green: 0.5, blue: 1.0), lineWidth: 2)
+                        )
                         .cornerRadius(12)
                 }
                 if !xController.sLastDescription.isEmpty {
@@ -139,17 +191,17 @@ struct ContentView: View {
                         Text("RELIRE")
                             .font(.system(size: 22, weight: .heavy))
                             .foregroundColor(.black)
-                            .frame(maxWidth: .infinity, minHeight: 62)
+                            .frame(maxWidth: .infinity, minHeight: 60)
                             .background(Color(red: 0.2, green: 0.85, blue: 1.0))
                             .cornerRadius(12)
                     }
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("JOURNAL EN DIRECT")
+                    Text(xController.bFreezeDisplay ? "LOGS CHRONOLOGIQUES (ÉCRAN FIGÉ)" : "LOGS CHRONOLOGIQUES EN DIRECT")
                         .font(.system(size: 18, weight: .heavy))
                         .foregroundColor(.orange)
-                    ForEach(xController.aEventLogs, id: \.self) { sLine in
-                        Text(sLine)
+                    ForEach(xController.aVisibleLogs) { zItem in
+                        Text(zItem.sText)
                             .font(.system(size: 16, weight: .bold, design: .monospaced))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -185,12 +237,17 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
     @Published var bLearningButton: Bool = false
-    @Published var iSignalCount: Int = 0
+    @Published var bFreezeDisplay: Bool = false
+    @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
-    @Published var sLastSignalDisplay: String = "Aucun signal reçu"
     @Published var sGattSummary: String = "Canaux : en attente..."
     @Published var sLastDescription: String = ""
-    @Published var aEventLogs: [String] = []
+    @Published var aUniqueSignalKeys: [String] = []
+    @Published var dUniqueSignals: [String: Int] = [:]
+    @Published var aVisibleLogs: [LogLineItem] = []
+    private var aAllLogsBuffer: [LogLineItem] = []
+    private let xLogFileUrl: URL
+    private let xTimeFormatter: DateFormatter
     private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
     private var xWriteCharacteristic: CBCharacteristic?
@@ -204,7 +261,12 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var xIntentContinuation: CheckedContinuation<String, Never>?
 
     override init() {
+        let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs.txt")
+        xTimeFormatter = DateFormatter()
+        xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
+        loadExistingLogFile()
         configureAudioSessionForGlasses()
         setupHardwareButtonObservers()
         xCentralManager = CBCentralManager(
@@ -214,22 +276,99 @@ final class BV300VisionController: NSObject, ObservableObject {
         )
     }
 
+    private func loadExistingLogFile() {
+        guard let sContent = try? String(contentsOf: xLogFileUrl, encoding: .utf8), !sContent.isEmpty else { return }
+        let aLines = sContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        aAllLogsBuffer = aLines.suffix(500).map { LogLineItem(sText: $0) }
+        aVisibleLogs = aAllLogsBuffer
+        iTotalLogLines = aLines.count
+    }
+
     private func appendLog(_ sMessage: String) {
-        let zFormatter = DateFormatter()
-        zFormatter.dateFormat = "HH:mm:ss"
-        let sEntry = "[\(zFormatter.string(from: Date()))] \(sMessage)"
-        aEventLogs.insert(sEntry, at: 0)
-        if aEventLogs.count > 25 {
-            aEventLogs.removeLast()
+        let sLine = "[\(xTimeFormatter.string(from: Date()))] \(sMessage)"
+        let zItem = LogLineItem(sText: sLine)
+        aAllLogsBuffer.append(zItem)
+        if aAllLogsBuffer.count > 500 {
+            aAllLogsBuffer.removeFirst()
+        }
+        iTotalLogLines += 1
+        if !bFreezeDisplay {
+            aVisibleLogs = aAllLogsBuffer
+        }
+        if let zData = (sLine + "\n").data(using: .utf8) {
+            if FileManager.default.fileExists(atPath: xLogFileUrl.path) {
+                if let zHandle = try? FileHandle(forWritingTo: xLogFileUrl) {
+                    zHandle.seekToEndOfFile()
+                    zHandle.write(zData)
+                    try? zHandle.close()
+                }
+            } else {
+                try? zData.write(to: xLogFileUrl, options: .atomic)
+            }
         }
     }
 
-    func copyDiagnosticReport() {
+    func toggleFreezeDisplay() {
+        bFreezeDisplay.toggle()
+        if !bFreezeDisplay {
+            aVisibleLogs = aAllLogsBuffer
+        }
+    }
+
+    func clearLogs() {
+        try? "".write(to: xLogFileUrl, atomically: true, encoding: .utf8)
+        aAllLogsBuffer.removeAll()
+        aVisibleLogs.removeAll()
+        aUniqueSignalKeys.removeAll()
+        dUniqueSignals.removeAll()
+        iTotalLogLines = 0
+        sStatusMessage = "Logs effacés."
+        appendLog("--- NOUVELLE SESSION DE LOGS ---")
+    }
+
+    private func buildCompleteReportText() -> String {
         let sSaved = UserDefaults.standard.string(forKey: sSavedTriggerKey) ?? "aucun"
-        let sHeader = "État: \(sStatusMessage)\nSignaux: \(iSignalCount)\nDernier: \(sLastSignalDisplay)\nBouton enregistré: \(sSaved)\n\(sGattSummary)\n--- JOURNAL ---\n"
-        UIPasteboard.general.string = sHeader + aEventLogs.joined(separator: "\n")
-        sStatusMessage = "Diagnostic copié."
-        speakText("Diagnostic copié.")
+        var aHeaderLines: [String] = [
+            "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===",
+            "État : \(sStatusMessage)",
+            "Bouton enregistré : \(sSaved)",
+            "\(sGattSummary)",
+            "--- SIGNAUX UNIQUES DÉTECTÉS ---"
+        ]
+        for sKey in aUniqueSignalKeys {
+            let iCount = dUniqueSignals[sKey] ?? 1
+            aHeaderLines.append("\(sKey) -> \(iCount) fois")
+        }
+        aHeaderLines.append("--- JOURNAL CHRONOLOGIQUE COMPLET ---")
+        let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
+        return aHeaderLines.joined(separator: "\n") + "\n" + sDiskLogs
+    }
+
+    func copyAllLogsToClipboard() {
+        UIPasteboard.general.string = buildCompleteReportText()
+        sStatusMessage = "Tous les logs copiés."
+        speakText("Tous les logs copiés.")
+    }
+
+    func shareLogFile() {
+        let sFullText = buildCompleteReportText()
+        try? sFullText.write(to: xLogFileUrl, atomically: true, encoding: .utf8)
+        let zActivityVC = UIActivityViewController(activityItems: [xLogFileUrl], applicationActivities: nil)
+        guard let zWindowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let zRootVC = zWindowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? zWindowScene.windows.first?.rootViewController else {
+            copyAllLogsToClipboard()
+            return
+        }
+        var zTopVC = zRootVC
+        while let zPresented = zTopVC.presentedViewController {
+            zTopVC = zPresented
+        }
+        if let zPopover = zActivityVC.popoverPresentationController {
+            zPopover.sourceView = zTopVC.view
+            zPopover.sourceRect = CGRect(x: zTopVC.view.bounds.midX, y: zTopVC.view.bounds.midY, width: 0, height: 0)
+            zPopover.permittedArrowDirections = []
+        }
+        zTopVC.present(zActivityVC, animated: true)
     }
 
     private func configureAudioSessionForGlasses() {
@@ -282,7 +421,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         guard bIsConnected, !bIsBusy else { return }
         bLearningButton = true
         sStatusMessage = "Appuyez sur le bouton des lunettes."
-        appendLog("Attente appui bouton...")
+        appendLog("Mode enregistrement bouton activé")
         speakText("Appuyez sur le bouton des lunettes.")
     }
 
@@ -333,10 +472,15 @@ final class BV300VisionController: NSObject, ObservableObject {
     }
 
     private func handleDiscreteSignal(sSource: String, sCode: String) {
-        iSignalCount += 1
         let sSignature = "\(sSource):\(sCode)"
-        sLastSignalDisplay = "[\(sSource)] \(sCode)"
-        appendLog("Signal #\(iSignalCount) : \(sSignature)")
+        let sDisplayKey = "[\(sSource)] \(sCode)"
+        if dUniqueSignals[sDisplayKey] == nil {
+            aUniqueSignalKeys.append(sDisplayKey)
+            dUniqueSignals[sDisplayKey] = 1
+        } else {
+            dUniqueSignals[sDisplayKey] = (dUniqueSignals[sDisplayKey] ?? 0) + 1
+        }
+        appendLog("Signal \(sDisplayKey)")
         if bLearningButton {
             UserDefaults.standard.set(sSignature, forKey: sSavedTriggerKey)
             bLearningButton = false
@@ -357,7 +501,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             handleDiscreteSignal(sSource: sCharUuid, sCode: sHex)
             return
         }
-        if zChunk.count <= 20 {
+        if zChunk.count <= 24 {
             let sHex = zChunk.map { String(format: "%02X", $0) }.joined(separator: " ")
             appendLog("Réponse BLE [\(sCharUuid)] (\(zChunk.count) o) : \(sHex)")
         }
@@ -366,7 +510,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         if xBleImageBuffer.isEmpty {
             if let zSoiRange = zChunk.range(of: zSoiMarker) {
                 xBleImageBuffer.append(zChunk.subdata(in: zSoiRange.lowerBound..<zChunk.endIndex))
-                appendLog("Début image JPEG détecté")
+                appendLog("Début JPEG détecté (\(zChunk.count) o)")
             }
             return
         } else {
