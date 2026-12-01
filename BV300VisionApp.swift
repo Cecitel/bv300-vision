@@ -1,7 +1,6 @@
 import SwiftUI
 import CoreBluetooth
 import AVFoundation
-import AudioToolbox
 import UIKit
 import AppIntents
 
@@ -205,7 +204,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v8.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v9.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -284,12 +283,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
-    private func playImmediateTriggerFeedback() {
-        configureAudioSessionForGlasses()
-        AudioServicesPlaySystemSound(1113)
-        speakText("Photo.")
-    }
-
     func speakText(_ sText: String) {
         configureAudioSessionForGlasses()
         if xSpeechSynthesizer.isSpeaking {
@@ -354,7 +347,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         bWaitingCameraIdle = true
         sStatusMessage = "Capture en cours..."
         appendLog("Simple appui bouton droit détecté -> attente fin capteur (08 00)...")
-        playImmediateTriggerFeedback()
+        speakText("Analyse.")
         xCameraIdleFallbackTask?.cancel()
         xCameraIdleFallbackTask = Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
@@ -382,15 +375,10 @@ final class BV300VisionController: NSObject, ObservableObject {
         bReceivingBleImage = true
         sStatusMessage = "Récupération de la photo..."
         if bSpeakResultDirectly && !bAlreadyAnnounced {
-            playImmediateTriggerFeedback()
+            speakText("Analyse.")
         }
-        // Séquence exacte validée par le journal 19:48:43 :
-        // 1) 02 00 08 01 prépare le mode photo IA (empêche 02 01 08 01 de lancer l'enregistrement vidéo)
-        // 2) 02 01 08 01 arme l'état capture (10 01)
-        // 3) 02 01 08 02 déclenche le transfert JPEG sur le canal 03 02 -> 03 03
         let aSequenceSteps: [(String, Data, UInt64)] = [
-            ("MY_02_00_V1", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01]), 550_000_000),
-            ("MY_02_01_V1", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x01]), 550_000_000),
+            ("MY_02_00_V1", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01]), 450_000_000),
             ("MY_02_01_V2", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02]), 2_000_000_000),
             ("MY_02_01_V2_RETRY", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02]), 2_000_000_000)
         ]
@@ -623,6 +611,44 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
+    private func extractDescriptionFromServerResponse(_ zResponseData: Data) -> String? {
+        let sRaw = String(data: zResponseData, encoding: .utf8)
+            ?? String(data: zResponseData, encoding: .isoLatin1)
+            ?? ""
+        let sClean = sRaw
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sClean.isEmpty else { return nil }
+        var sJsonCandidate = sClean
+        if let zFirstBrace = sClean.firstIndex(of: "{"),
+           let zLastBrace = sClean.lastIndex(of: "}"),
+           zFirstBrace <= zLastBrace {
+            sJsonCandidate = String(sClean[zFirstBrace...zLastBrace])
+        }
+        if let zJsonData = sJsonCandidate.data(using: .utf8),
+           let zObj = try? JSONSerialization.jsonObject(with: zJsonData, options: [.fragmentsAllowed]) as? [String: Any] {
+            let aCandidateKeys = ["description", "reponse", "response", "texte", "text", "message", "result", "answer"]
+            for sKey in aCandidateKeys {
+                if let sVal = zObj[sKey] as? String {
+                    let sTrimmed = sVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sTrimmed.isEmpty {
+                        return sTrimmed
+                    }
+                }
+            }
+            if let sErr = (zObj["error"] as? String) ?? (zObj["erreur"] as? String) {
+                let sTrimmedErr = sErr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sTrimmedErr.isEmpty {
+                    return "Erreur serveur : \(sTrimmedErr)"
+                }
+            }
+        }
+        if !sClean.hasPrefix("<") {
+            return sClean
+        }
+        return nil
+    }
+
     private func uploadPhotoAndFinish(zJpegData: Data) async {
         guard let zUrl = URL(string: sServerUrl) else {
             finishCurrentCycle(with: "Adresse serveur invalide.")
@@ -647,14 +673,18 @@ final class BV300VisionController: NSObject, ObservableObject {
                 finishCurrentCycle(with: "Réponse serveur invalide.")
                 return
             }
-            appendLog("Réponse HTTP \(zHttpResponse.statusCode)")
-            if let zJson = try JSONSerialization.jsonObject(with: zResponseData) as? [String: Any],
-               zHttpResponse.statusCode == 200,
-               let sDescription = zJson["description"] as? String {
+            let sRawText = String(data: zResponseData, encoding: .utf8) ?? "<binaire \(zResponseData.count) o>"
+            let sPreview = sRawText
+                .replacingOccurrences(of: "\u{FEFF}", with: "")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            appendLog("Réponse HTTP \(zHttpResponse.statusCode) (\(zResponseData.count) o) : \(String(sPreview.prefix(160)))")
+            if zHttpResponse.statusCode == 200,
+               let sDescription = extractDescriptionFromServerResponse(zResponseData) {
                 sLastDescription = sDescription
                 finishCurrentCycle(with: sDescription)
             } else {
-                finishCurrentCycle(with: "Erreur d'analyse serveur.")
+                finishCurrentCycle(with: "Erreur serveur HTTP \(zHttpResponse.statusCode).")
             }
         } catch {
             appendLog("Erreur réseau : \(error.localizedDescription)")
