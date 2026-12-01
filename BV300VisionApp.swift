@@ -204,7 +204,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v9.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v10.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -649,7 +649,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         return nil
     }
 
-    private func uploadPhotoAndFinish(zJpegData: Data) async {
+    private func uploadPhotoAndFinish(zJpegData: Data, iAttempt: Int = 1) async {
         guard let zUrl = URL(string: sServerUrl) else {
             finishCurrentCycle(with: "Adresse serveur invalide.")
             return
@@ -678,7 +678,17 @@ final class BV300VisionController: NSObject, ObservableObject {
                 .replacingOccurrences(of: "\u{FEFF}", with: "")
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            appendLog("Réponse HTTP \(zHttpResponse.statusCode) (\(zResponseData.count) o) : \(String(sPreview.prefix(160)))")
+            appendLog("Réponse HTTP \(zHttpResponse.statusCode) (essai \(iAttempt), \(zResponseData.count) o) : \(String(sPreview.prefix(160)))")
+            if zResponseData.isEmpty && zHttpResponse.statusCode == 200 {
+                if iAttempt < 2 {
+                    appendLog("Réponse serveur vide (0 o) -> nouvelle tentative envoi photo...")
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    await uploadPhotoAndFinish(zJpegData: zJpegData, iAttempt: iAttempt + 1)
+                    return
+                }
+                finishCurrentCycle(with: "Le serveur n'a renvoyé aucune description.")
+                return
+            }
             if zHttpResponse.statusCode == 200,
                let sDescription = extractDescriptionFromServerResponse(zResponseData) {
                 sLastDescription = sDescription
