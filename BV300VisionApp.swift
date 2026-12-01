@@ -89,7 +89,7 @@ struct ContentView: View {
                 Button(action: {
                     xController.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: false)
                 }) {
-                    Text("OBSERVER (0 PHOTO HD STOCKÉE)")
+                    Text("OBSERVER (PURGE MÉMOIRE HD)")
                         .font(.system(size: 21, weight: .heavy))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 66)
@@ -100,13 +100,24 @@ struct ContentView: View {
                 Button(action: {
                     xController.toggleRightButtonTrigger()
                 }) {
-                    Text(xController.bTriggerOnRightButton ? "BOUTON DROIT : ACTIVÉ" : "BOUTON DROIT : DÉSACTIVÉ (ANTI-DOUBLON)")
+                    Text(xController.bTriggerOnRightButton ? "BOUTON DROIT : ACTIVÉ" : "BOUTON DROIT : DÉSACTIVÉ")
                         .font(.system(size: 18, weight: .heavy))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 56)
                         .background(xController.bTriggerOnRightButton ? Color.yellow : Color(red: 0.2, green: 0.85, blue: 1.0))
                         .cornerRadius(12)
                 }
+                Button(action: {
+                    xController.purgeStoredHdPhotosViaBle()
+                }) {
+                    Text("PURGER MÉMOIRE HD MAINTENANT")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(Color(red: 0.75, green: 0.15, blue: 0.15))
+                        .cornerRadius(12)
+                }
+                .disabled(!xController.bIsConnected)
                 if !xController.sLastDescription.isEmpty {
                     Text(xController.sLastDescription)
                         .font(.system(size: 22, weight: .bold))
@@ -134,7 +145,7 @@ struct ContentView: View {
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    Text("Bouton gauche (appui court) ou Siri : 1 déclenchement, 0 photo HD stockée")
+                    Text("Boutons gauche / droit ou Siri : capture BLE + purge mémoire HD")
                         .font(.system(size: 16, weight: .heavy))
                         .foregroundColor(.yellow)
                 }
@@ -449,11 +460,24 @@ final class BV300VisionController: NSObject, ObservableObject {
         zPeripheral.writeValue(zData, for: zChar, type: zWriteType)
     }
 
+    func purgeStoredHdPhotosViaBle() {
+        guard bIsConnected, let zTargetChar = xPrimaryWriteCharacteristic else { return }
+        let zQueryMem = buildMoYoungPacket(service: 0x01, cmd: 0x04, payload: [])
+        let zClearMem = buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01])
+        writeMoYoungPacket(zClearMem, to: zTargetChar, label: "MY_02_03_PURGE_HD")
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if !Task.isCancelled && self.bIsConnected, let zChar = self.xPrimaryWriteCharacteristic {
+                self.writeMoYoungPacket(zQueryMem, to: zChar, label: "MY_01_04_QUERY_MEM")
+            }
+        }
+    }
+
     private func scheduleCaptureAfterCameraReady() {
         guard bIsConnected, !bIsBusy, !bWaitingCameraIdle, Date() >= dCooldownUntil else { return }
         bWaitingCameraIdle = true
         sStatusMessage = "Capture en cours..."
-        appendLog("Simple appui bouton droit détecté -> attente fin capteur (08 00)...")
+        appendLog("Appui bouton droit détecté -> attente fin capteur (08 00)...")
         speakText("Analyse.")
         xCameraIdleFallbackTask?.cancel()
         xCameraIdleFallbackTask = Task {
@@ -469,7 +493,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     func captureAndAnalyzeViaBle(bSpeakResultDirectly: Bool, bAlreadyAnnounced: Bool = false) {
         guard bIsConnected, !bIsBusy else { return }
         guard let zTargetChar = xPrimaryWriteCharacteristic else {
-            finishCurrentCycle(with: "Canal écriture FE11 introuvable.")
+            finishCurrentCycle(with: "Canal écriture FE11 introuvable.", bPurgeHdMemory: false)
             return
         }
         bWaitingCameraIdle = false
@@ -499,7 +523,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
-                self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
+                self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.", bPurgeHdMemory: false)
             }
         }
     }
@@ -709,7 +733,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             let iRightShutter = dFields[1] ?? 0
             if iRightShutter == 1 {
                 if !bTriggerOnRightButton {
-                    appendLog("Appui bouton droit ignoré (mode bouton gauche / Siri uniquement)")
+                    appendLog("Appui bouton droit ignoré")
                     return
                 }
                 if !bIsBusy && !bReceivingBleImage {
@@ -741,7 +765,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         guard !zRawBuffer.isEmpty else {
-            finishCurrentCycle(with: "Photo vide reçue des lunettes.")
+            finishCurrentCycle(with: "Photo vide reçue des lunettes.", bPurgeHdMemory: false)
             return
         }
         let zSoiMarker = Data([0xFF, 0xD8])
@@ -750,7 +774,7 @@ final class BV300VisionController: NSObject, ObservableObject {
               let zEoiRange = zRawBuffer.range(of: zEoiMarker, options: .backwards),
               zSoiRange.lowerBound < zEoiRange.upperBound else {
             appendLog("Marqueurs JPEG absents sur \(zRawBuffer.count) octets (\(iChunks) paquets)")
-            finishCurrentCycle(with: "Format photo invalide.")
+            finishCurrentCycle(with: "Format photo invalide.", bPurgeHdMemory: false)
             return
         }
         let zCompleteJpeg = zRawBuffer.subdata(in: zSoiRange.lowerBound..<zEoiRange.upperBound)
@@ -764,7 +788,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             }
         } else {
             appendLog("Échec décodage UIImage (\(zCompleteJpeg.count) o)")
-            finishCurrentCycle(with: "Photo illisible.")
+            finishCurrentCycle(with: "Photo illisible.", bPurgeHdMemory: false)
         }
     }
 
@@ -808,7 +832,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     private func uploadPhotoAndFinish(zJpegData: Data, bIsOcrMode: Bool, iAttempt: Int = 1) async {
         guard let zUrl = URL(string: sServerUrl) else {
-            finishCurrentCycle(with: "Adresse serveur invalide.")
+            finishCurrentCycle(with: "Adresse serveur invalide.", bPurgeHdMemory: false)
             return
         }
         let sBoundary = "Boundary-\(UUID().uuidString)"
@@ -830,7 +854,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         do {
             let (zResponseData, zResponse) = try await URLSession.shared.data(for: zRequest)
             guard let zHttpResponse = zResponse as? HTTPURLResponse else {
-                finishCurrentCycle(with: "Réponse serveur invalide.")
+                finishCurrentCycle(with: "Réponse serveur invalide.", bPurgeHdMemory: false)
                 return
             }
             let sRawText = String(data: zResponseData, encoding: .utf8) ?? "<binaire \(zResponseData.count) o>"
@@ -846,23 +870,23 @@ final class BV300VisionController: NSObject, ObservableObject {
                     await uploadPhotoAndFinish(zJpegData: zJpegData, bIsOcrMode: bIsOcrMode, iAttempt: iAttempt + 1)
                     return
                 }
-                finishCurrentCycle(with: "Le serveur n'a renvoyé aucune description.")
+                finishCurrentCycle(with: "Le serveur n'a renvoyé aucune description.", bPurgeHdMemory: true)
                 return
             }
             if zHttpResponse.statusCode == 200,
                let sDescription = extractDescriptionFromServerResponse(zResponseData) {
                 sLastDescription = sDescription
-                finishCurrentCycle(with: sDescription)
+                finishCurrentCycle(with: sDescription, bPurgeHdMemory: true)
             } else {
-                finishCurrentCycle(with: "Erreur serveur HTTP \(zHttpResponse.statusCode).")
+                finishCurrentCycle(with: "Erreur serveur HTTP \(zHttpResponse.statusCode).", bPurgeHdMemory: false)
             }
         } catch {
             appendLog("Erreur réseau : \(error.localizedDescription)")
-            finishCurrentCycle(with: "Erreur de connexion Internet.")
+            finishCurrentCycle(with: "Erreur de connexion Internet.", bPurgeHdMemory: false)
         }
     }
 
-    private func finishCurrentCycle(with sMessage: String) {
+    private func finishCurrentCycle(with sMessage: String, bPurgeHdMemory: Bool = true) {
         xCameraIdleFallbackTask?.cancel()
         xProbeTask?.cancel()
         xTimeoutTask?.cancel()
@@ -874,6 +898,9 @@ final class BV300VisionController: NSObject, ObservableObject {
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         sStatusMessage = sMessage
+        if bPurgeHdMemory {
+            purgeStoredHdPhotosViaBle()
+        }
         if let zContinuation = xIntentContinuation {
             xIntentContinuation = nil
             zContinuation.resume(returning: sMessage)
@@ -947,7 +974,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             sGattSummary = "Canaux : déconnecté"
             appendLog("Lunettes déconnectées")
             if bReceivingBleImage {
-                finishCurrentCycle(with: "Lunettes déconnectées.")
+                finishCurrentCycle(with: "Lunettes déconnectées.", bPurgeHdMemory: false)
             }
             startBluetooth()
         }
@@ -993,7 +1020,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             sGattSummary = "Actif: \(sActiveWrite) | Écr: \(sAllWrites) | Écoute: \(sAllNotifies)"
             if xPrimaryWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
                 bIsConnected = true
-                sStatusMessage = "Lunettes connectées. Testez le bouton gauche ou Siri."
+                sStatusMessage = "Lunettes connectées. Prêt."
                 appendLog("Prêt -> \(sGattSummary)")
                 startBatteryPollingLoop()
             }
