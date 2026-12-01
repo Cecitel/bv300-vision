@@ -4,7 +4,6 @@ import AVFoundation
 import UIKit
 import AppIntents
 import NetworkExtension
-import SystemConfiguration.CaptiveNetwork
 import Darwin
 
 @main
@@ -246,7 +245,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v12.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v13.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -473,10 +472,10 @@ final class BV300VisionController: NSObject, ObservableObject {
         bIsBusy = true
         bReceivingBleImage = false
         bSpeakDirectlyOnFinish = bSpeakResultDirectly
-        sStatusMessage = "Activation Wi-Fi des lunettes..."
+        sStatusMessage = "Capture HD et activation Wi-Fi..."
         appendLog("--- DÉMARRAGE MODE OCR HAUTE RÉSOLUTION WI-FI ---")
         if bSpeakResultDirectly {
-            speakText("Activation du Wi-Fi haute résolution.")
+            speakText("Capture haute résolution et activation du Wi-Fi.")
         }
         if Date().timeIntervalSince(dLastHardwarePhotoDate) > 15.0 {
             appendLog("Prise préalable d'une photo HD matérielle...")
@@ -484,63 +483,85 @@ final class BV300VisionController: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 2_600_000_000)
         }
         let aWifiTriggerPackets: [(String, Data)] = [
-            ("WIFI_02_03", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01])),
             ("WIFI_02_04", buildMoYoungPacket(service: 0x02, cmd: 0x04, payload: [0x08, 0x01])),
-            ("WIFI_02_00_V3", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x03])),
+            ("WIFI_02_03_F2_1", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x10, 0x01])),
+            ("WIFI_02_03_F2_STR", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x12, 0x00])),
             ("WIFI_01_07", buildMoYoungPacket(service: 0x01, cmd: 0x07, payload: [0x08, 0x01]))
         ]
         for zPkt in aWifiTriggerPackets {
-            if !sDetectedWifiSsid.isEmpty {
-                break
-            }
             writeMoYoungPacket(zPkt.1, to: zTargetChar, label: zPkt.0)
-            try? await Task.sleep(nanoseconds: 650_000_000)
+            try? await Task.sleep(nanoseconds: 550_000_000)
         }
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await triggerLocalNetworkAuthorizationPrompt()
+        let sInitialGateway = detectWifiGatewayIp() ?? ""
+        appendLog("Passerelle Wi-Fi en0 initiale : \(sInitialGateway.isEmpty ? "aucune" : sInitialGateway)")
+        var sJoinedViaHotspotApi: String? = nil
         let aCandidateSsids = buildCandidateWifiSsids()
-        let aCandidatePasswords = buildCandidateWifiPasswords()
-        var sJoinedSsid: String? = nil
-        sStatusMessage = "Connexion Wi-Fi lunettes..."
-        appendLog("Candidats SSID : \(aCandidateSsids.joined(separator: ", "))")
-        outerLoop: for sSsid in aCandidateSsids {
-            for sPass in aCandidatePasswords {
-                appendLog("Tentative connexion Wi-Fi : \(sSsid)")
-                let bJoined = await applyHotspotConfiguration(ssid: sSsid, passphrase: sPass)
-                if bJoined {
-                    sJoinedSsid = sSsid
-                    appendLog("Connecté au Wi-Fi : \(sSsid)")
-                    break outerLoop
+        if let sPrimarySsid = aCandidateSsids.first {
+            let bJoined = await applyHotspotConfiguration(ssid: sPrimarySsid, passphrase: sDetectedWifiPassword.isEmpty ? "12345678" : sDetectedWifiPassword)
+            if bJoined {
+                sJoinedViaHotspotApi = sPrimarySsid
+                appendLog("Connexion Wi-Fi automatique réussie : \(sPrimarySsid)")
+            }
+        }
+        defer {
+            if let sSsidToRemove = sJoinedViaHotspotApi {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sSsidToRemove)
+                appendLog("Configuration Wi-Fi \(sSsidToRemove) libérée (retour Internet)")
+            }
+        }
+        var zHdJpegData: Data? = nil
+        if sJoinedViaHotspotApi != nil {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            zHdJpegData = await downloadLatestJpegFromGlassesHttp()
+        } else {
+            sStatusMessage = "Connectez l'iPhone au Wi-Fi \(aCandidateSsids.first ?? "BV300") dans Réglages (35 s)..."
+            appendLog("En attente connexion Wi-Fi manuelle ou Raccourci vers \(aCandidateSsids.joined(separator: " / "))...")
+            if bSpeakResultDirectly {
+                speakText("Wi-Fi des lunettes activé. Connectez l'iPhone au réseau \(aCandidateSsids.first ?? "des lunettes") dans Réglages.")
+            }
+            for iTick in 1...18 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let sCurrentGateway = detectWifiGatewayIp() ?? ""
+                if !sCurrentGateway.isEmpty && (sCurrentGateway != sInitialGateway || iTick == 1 || iTick % 3 == 0) {
+                    appendLog("Test HTTP sur passerelle en0 : \(sCurrentGateway.isEmpty ? "192.168.43.1" : sCurrentGateway)")
+                    if let zFoundData = await downloadLatestJpegFromGlassesHttp() {
+                        zHdJpegData = zFoundData
+                        break
+                    }
                 }
             }
         }
-        guard let sActiveSsid = sJoinedSsid else {
-            appendLog("Échec connexion automatique au Wi-Fi des lunettes")
-            finishCurrentCycle(with: "Impossible de joindre le Wi-Fi des lunettes. Vérifiez la capacité Hotspot Configuration dans Xcode.")
+        guard let zFinalHdJpeg = zHdJpegData else {
+            finishCurrentCycle(with: "Aucune photo haute résolution récupérée via le Wi-Fi des lunettes.")
             return
         }
-        defer {
-            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sActiveSsid)
-            appendLog("Configuration Wi-Fi \(sActiveSsid) libérée (retour Internet)")
+        if let sSsidToRemove = sJoinedViaHotspotApi {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sSsidToRemove)
+            sJoinedViaHotspotApi = nil
+            appendLog("Attente bascule vers réseau Internet (4G/Wi-Fi)...")
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
         }
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        sStatusMessage = "Téléchargement photo 3280×2464..."
-        guard let zHdJpegData = await downloadLatestJpegFromGlassesHttp() else {
-            finishCurrentCycle(with: "Aucune photo haute résolution trouvée sur le serveur Wi-Fi des lunettes.")
-            return
-        }
-        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sActiveSsid)
-        appendLog("Attente bascule vers réseau Internet (4G/Wi-Fi)...")
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
-        if let zImage = UIImage(data: zHdJpegData) {
+        if let zImage = UIImage(data: zFinalHdJpeg) {
             let iW = Int(zImage.size.width * zImage.scale)
             let iH = Int(zImage.size.height * zImage.scale)
             sStatusMessage = "Analyse HD \(iW)×\(iH)..."
-            appendLog("Photo HD prête : \(iW)x\(iH) px (\(zHdJpegData.count) octets)")
+            appendLog("Photo HD prête : \(iW)x\(iH) px (\(zFinalHdJpeg.count) octets)")
             if bSpeakResultDirectly {
-                speakText("Photo haute résolution reçue, analyse en cours.")
+                speakText("Photo haute résolution reçue, lecture du texte en cours.")
             }
         }
-        await uploadPhotoAndFinish(zJpegData: zHdJpegData, bIsOcrMode: true)
+        await uploadPhotoAndFinish(zJpegData: zFinalHdJpeg, bIsOcrMode: true)
+    }
+
+    private func triggerLocalNetworkAuthorizationPrompt() async {
+        guard let zProbeUrl = URL(string: "http://192.168.43.1/") else { return }
+        let zConfig = URLSessionConfiguration.ephemeral
+        zConfig.timeoutIntervalForRequest = 1.5
+        zConfig.timeoutIntervalForResource = 1.5
+        let zSession = URLSession(configuration: zConfig)
+        appendLog("Sonde réseau local http://192.168.43.1/ (déclenchement autorisation iOS)...")
+        _ = try? await zSession.data(from: zProbeUrl)
     }
 
     private func buildCandidateWifiSsids() -> [String] {
@@ -555,19 +576,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         for sFallback in ["BV300", "HeyCyan", "Glass_AP", "AI_Glass"] {
             if !aList.contains(sFallback) {
                 aList.append(sFallback)
-            }
-        }
-        return aList
-    }
-
-    private func buildCandidateWifiPasswords() -> [String] {
-        var aList: [String] = []
-        if !sDetectedWifiPassword.isEmpty {
-            aList.append(sDetectedWifiPassword)
-        }
-        for sPass in ["12345678", "123456789", "00000000", ""] {
-            if !aList.contains(sPass) {
-                aList.append(sPass)
             }
         }
         return aList
@@ -588,7 +596,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                     if iCode == NEHotspotConfigurationError.alreadyAssociated.rawValue {
                         zContinuation.resume(returning: true)
                     } else {
-                        self.appendLog("Hotspot \(sSsid) erreur (\(iCode)) : \(zErr.localizedDescription)")
+                        self.appendLog("Hotspot \(sSsid) non autorisé (code \(iCode)) : bascule manuelle active")
                         zContinuation.resume(returning: false)
                     }
                 } else {
@@ -626,7 +634,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private func downloadLatestJpegFromGlassesHttp() async -> Data? {
         var aBaseHosts: [String] = []
         if let sGateway = detectWifiGatewayIp() {
-            appendLog("Passerelle Wi-Fi en0 détectée : http://\(sGateway)")
+            appendLog("Passerelle Wi-Fi en0 active : http://\(sGateway)")
             aBaseHosts.append("http://\(sGateway)")
         }
         for sDefaultHost in ["http://192.168.43.1", "http://192.168.42.1", "http://192.168.1.1", "http://192.168.0.1"] {
@@ -636,8 +644,8 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         let aPaths = ["/", "/files/", "/DCIM/", "/DCIM/100MEDIA/", "/DCIM/PHOTO/", "/photo/", "/media/", "/api/files"]
         let zConfig = URLSessionConfiguration.ephemeral
-        zConfig.timeoutIntervalForRequest = 4.0
-        zConfig.timeoutIntervalForResource = 12.0
+        zConfig.timeoutIntervalForRequest = 3.0
+        zConfig.timeoutIntervalForResource = 10.0
         let zSession = URLSession(configuration: zConfig)
         for sHost in aBaseHosts {
             for sPath in aPaths {
@@ -646,7 +654,8 @@ final class BV300VisionController: NSObject, ObservableObject {
                       let zHttp = zResp as? HTTPURLResponse,
                       zHttp.statusCode == 200 else { continue }
                 let sBody = String(data: zData, encoding: .utf8) ?? ""
-                appendLog("Serveur HTTP trouvé : \(zDirUrl.absoluteString) (\(zData.count) o)")
+                let sPreview = sBody.replacingOccurrences(of: "\n", with: " ").prefix(160)
+                appendLog("Serveur HTTP trouvé : \(zDirUrl.absoluteString) (\(zData.count) o) -> \(sPreview)")
                 let aJpgLinks = extractJpgUrls(from: sBody, baseUrl: zDirUrl)
                 if let zLatestUrl = aJpgLinks.last {
                     appendLog("Téléchargement JPEG HD : \(zLatestUrl.absoluteString)")
@@ -838,7 +847,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         if bService != 0xFF && !zPayload.isEmpty {
             let aTokens = extractAsciiTokens(from: zPayload)
             if !aTokens.isEmpty {
-                appendLog("Chaînes Wi-Fi détectées [\(String(format: "%02X:%02X", bService, bCmd))] : \(aTokens.joined(separator: " | "))")
+                appendLog("Chaînes détectées [\(String(format: "%02X:%02X", bService, bCmd))] : \(aTokens.joined(separator: " | "))")
                 if let sFirst = aTokens.first {
                     sDetectedWifiSsid = sFirst
                 }
