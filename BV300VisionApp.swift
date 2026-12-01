@@ -57,6 +57,23 @@ struct ContentView: View {
                     .font(.system(size: 28, weight: .heavy))
                     .foregroundColor(Color(red: 0.2, green: 0.85, blue: 1.0))
                     .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 10) {
+                    Image(systemName: xController.sBatteryIconName)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(xController.cBatteryColor)
+                    Text(xController.sTelemetryDisplayText)
+                        .font(.system(size: 19, weight: .heavy))
+                        .foregroundColor(xController.cBatteryColor)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity)
+                .background(Color(white: 0.1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(xController.cBatteryColor, lineWidth: 2)
+                )
+                .cornerRadius(12)
+                .accessibilityElement(children: .combine)
                 Text(xController.sStatusMessage)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(.yellow)
@@ -72,14 +89,24 @@ struct ContentView: View {
                 Button(action: {
                     xController.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: false)
                 }) {
-                    Text("OBSERVER (SANS MÉMOIRE)")
-                        .font(.system(size: 22, weight: .heavy))
+                    Text("OBSERVER (0 PHOTO HD STOCKÉE)")
+                        .font(.system(size: 21, weight: .heavy))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 66)
                         .background(Color(red: 0.2, green: 1.0, blue: 0.4))
                         .cornerRadius(12)
                 }
                 .disabled(xController.bIsBusy || !xController.bIsConnected)
+                Button(action: {
+                    xController.toggleRightButtonTrigger()
+                }) {
+                    Text(xController.bTriggerOnRightButton ? "BOUTON DROIT : ACTIVÉ" : "BOUTON DROIT : DÉSACTIVÉ (ANTI-DOUBLON)")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .background(xController.bTriggerOnRightButton ? Color.yellow : Color(red: 0.2, green: 0.85, blue: 1.0))
+                        .cornerRadius(12)
+                }
                 if !xController.sLastDescription.isEmpty {
                     Text(xController.sLastDescription)
                         .font(.system(size: 22, weight: .bold))
@@ -107,7 +134,7 @@ struct ContentView: View {
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    Text("Siri « Observer avec Cécitel Vision » : 0 photo stockée sur les lunettes")
+                    Text("Bouton gauche (appui court) ou Siri : 1 déclenchement, 0 photo HD stockée")
                         .font(.system(size: 16, weight: .heavy))
                         .foregroundColor(.yellow)
                 }
@@ -186,7 +213,10 @@ final class BV300VisionController: NSObject, ObservableObject {
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
     @Published var bFreezeDisplay: Bool = false
+    @Published var bTriggerOnRightButton: Bool = true
     @Published var iTotalLogLines: Int = 0
+    @Published var iBatteryLevel: Int? = nil
+    @Published var iStoredHdPhotosCount: Int? = nil
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
     @Published var sLastDescription: String = ""
@@ -199,6 +229,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var aWriteCharacteristics: [CBCharacteristic] = []
     private var xPrimaryWriteCharacteristic: CBCharacteristic?
     private var aNotifyCharacteristics: [CBCharacteristic] = []
+    private var xBatteryCharacteristic: CBCharacteristic?
     private let xSpeechSynthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer()
     private var xBleFrameBuffer: Data = Data()
     private var xBleImageBuffer: Data = Data()
@@ -207,15 +238,56 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var bWaitingCameraIdle: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
     private var dCooldownUntil: Date = Date.distantPast
+    private var xBatteryPollTask: Task<Void, Never>?
     private var xCameraIdleFallbackTask: Task<Void, Never>?
     private var xProbeTask: Task<Void, Never>?
     private var xTimeoutTask: Task<Void, Never>?
     private var xEoiFallbackTask: Task<Void, Never>?
     private var xIntentContinuation: CheckedContinuation<String, Never>?
 
+    var sTelemetryDisplayText: String {
+        let sBatt = iBatteryLevel != nil ? "\(iBatteryLevel!) %" : (bIsConnected ? "..." : "--")
+        let sPhotos = iStoredHdPhotosCount != nil ? "\(iStoredHdPhotosCount!)" : "--"
+        if bIsConnected {
+            return "Batterie : \(sBatt) | Photos HD : \(sPhotos)"
+        } else {
+            return "Lunettes non connectées"
+        }
+    }
+
+    var sBatteryIconName: String {
+        guard let iLevel = iBatteryLevel else {
+            return "battery.0"
+        }
+        if iLevel > 80 {
+            return "battery.100"
+        } else if iLevel > 55 {
+            return "battery.75"
+        } else if iLevel > 30 {
+            return "battery.50"
+        } else if iLevel > 15 {
+            return "battery.25"
+        } else {
+            return "battery.0"
+        }
+    }
+
+    var cBatteryColor: Color {
+        guard let iLevel = iBatteryLevel else {
+            return Color.gray
+        }
+        if iLevel <= 20 {
+            return Color.red
+        } else if iLevel <= 40 {
+            return Color.orange
+        } else {
+            return Color(red: 0.2, green: 1.0, blue: 0.4)
+        }
+    }
+
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v14.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v16.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -260,6 +332,13 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
+    func toggleRightButtonTrigger() {
+        bTriggerOnRightButton.toggle()
+        let sMsg = bTriggerOnRightButton ? "Déclenchement bouton droit activé." : "Déclenchement bouton droit désactivé."
+        appendLog(sMsg)
+        speakText(sMsg)
+    }
+
     func toggleFreezeDisplay() {
         bFreezeDisplay.toggle()
         if !bFreezeDisplay {
@@ -277,11 +356,28 @@ final class BV300VisionController: NSObject, ObservableObject {
     }
 
     func copyAllLogsToClipboard() {
-        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n--- JOURNAL ---\n"
+        let sBattInfo = iBatteryLevel != nil ? "\(iBatteryLevel!) %" : "inconnue"
+        let sPhotosInfo = iStoredHdPhotosCount != nil ? "\(iStoredHdPhotosCount!)" : "inconnu"
+        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\nBatterie : \(sBattInfo) | Photos HD en mémoire : \(sPhotosInfo)\n\(sGattSummary)\n--- JOURNAL ---\n"
         let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
         UIPasteboard.general.string = sHeader + sDiskLogs
         sStatusMessage = "Logs copiés."
         speakText("Logs copiés.")
+    }
+
+    private func startBatteryPollingLoop() {
+        xBatteryPollTask?.cancel()
+        xBatteryPollTask = Task {
+            while !Task.isCancelled {
+                if let zPeripheral = self.xPeripheral,
+                   let zBattChar = self.xBatteryCharacteristic,
+                   zPeripheral.state == .connected,
+                   zBattChar.properties.contains(.read) {
+                    zPeripheral.readValue(for: zBattChar)
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
     }
 
     private func configureAudioSessionForGlasses() {
@@ -426,6 +522,28 @@ final class BV300VisionController: NSObject, ObservableObject {
         return nil
     }
 
+    private func parseProtobufVarintMap(from zPayload: Data) -> [Int: UInt64] {
+        var dMap: [Int: UInt64] = [:]
+        var iOffset = 0
+        while iOffset < zPayload.count {
+            guard let iTag = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+            let iFieldNumber = Int(iTag >> 3)
+            let iWireType = Int(iTag & 0x07)
+            if iWireType == 0 {
+                guard let iVal = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+                dMap[iFieldNumber] = iVal
+            } else if iWireType == 2 {
+                guard let iLen = readProtobufVarint(from: zPayload, at: &iOffset) else { break }
+                let iByteLen = Int(iLen)
+                guard iOffset + iByteLen <= zPayload.count else { break }
+                iOffset += iByteLen
+            } else {
+                break
+            }
+        }
+        return dMap
+    }
+
     private func parseService03ImageChunk(from zPayload: Data) -> (iChunkIndex: Int, zJpegSlice: Data)? {
         var iOffset = 0
         var iChunkIndex = 0
@@ -460,6 +578,13 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     private func processIncomingBleChunk(_ zChunk: Data, from sCharUuid: String) {
         if sCharUuid == "2A19" {
+            if let bLevel = zChunk.first, bLevel <= 100 {
+                let iNewLevel = Int(bLevel)
+                if iBatteryLevel != iNewLevel {
+                    iBatteryLevel = iNewLevel
+                    appendLog("Batterie lunettes : \(iNewLevel) %")
+                }
+            }
             return
         }
         if sCharUuid != "FE10" {
@@ -554,16 +679,45 @@ final class BV300VisionController: NSObject, ObservableObject {
         } else {
             appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
         }
-        if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
-            let bStateTag = zPayload[zPayload.startIndex]
-            let bStateVal = zPayload[zPayload.startIndex + 1]
-            if bStateTag == 0x08 && bStateVal == 0x01 {
+        if bService == 0x01 && bCmd == 0x04 {
+            let dCounts = parseProtobufVarintMap(from: zPayload)
+            let iPhotos = Int(dCounts[2] ?? 0)
+            let iVideos = Int(dCounts[3] ?? 0)
+            let iAudios = Int(dCounts[4] ?? 0)
+            iStoredHdPhotosCount = iPhotos
+            appendLog("Mémoire lunettes [01 04] : \(iPhotos) photo(s) HD, \(iVideos) vidéo(s), \(iAudios) audio(s)")
+            return
+        }
+        if bService == 0x02 && bCmd != 0x00 && bCmd != 0x01 {
+            appendLog("Événement IA / bouton gauche [02 \(String(format: "%02X", bCmd))] détecté !")
+            if !bIsBusy && !bReceivingBleImage && Date() >= dCooldownUntil {
+                captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: false)
+            }
+            return
+        }
+        if bService == 0x01 && bCmd == 0x09 {
+            let dFields = parseProtobufVarintMap(from: zPayload)
+            for (iField, iVal) in dFields.sorted(by: { $0.key < $1.key }) {
+                if ![1, 2, 7].contains(iField) && iVal > 0 {
+                    appendLog("Événement bouton gauche / auxiliaire [01 09 champ \(iField)=\(iVal)] détecté !")
+                    if !bIsBusy && !bReceivingBleImage && Date() >= dCooldownUntil {
+                        captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: false)
+                    }
+                    return
+                }
+            }
+            let iRightShutter = dFields[1] ?? 0
+            if iRightShutter == 1 {
+                if !bTriggerOnRightButton {
+                    appendLog("Appui bouton droit ignoré (mode bouton gauche / Siri uniquement)")
+                    return
+                }
                 if !bIsBusy && !bReceivingBleImage {
                     scheduleCaptureAfterCameraReady()
                 }
                 return
             }
-            if bStateTag == 0x08 && bStateVal == 0x00 && bWaitingCameraIdle {
+            if iRightShutter == 0 && bWaitingCameraIdle {
                 bWaitingCameraIdle = false
                 xCameraIdleFallbackTask?.cancel()
                 appendLog("Capteur libre (08 00) -> stabilisation 300 ms puis transfert BLE...")
@@ -748,6 +902,8 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                 startBluetooth()
             } else if central.state == .poweredOff {
                 bIsConnected = false
+                iBatteryLevel = nil
+                iStoredHdPhotosCount = nil
                 sStatusMessage = "Bluetooth désactivé."
             }
         }
@@ -777,8 +933,12 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
+            xBatteryPollTask?.cancel()
             bIsConnected = false
             bWaitingCameraIdle = false
+            iBatteryLevel = nil
+            iStoredHdPhotosCount = nil
+            xBatteryCharacteristic = nil
             xBleFrameBuffer.removeAll()
             xPeripheral = nil
             aWriteCharacteristics.removeAll()
@@ -820,6 +980,12 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
                         peripheral.setNotifyValue(true, for: zChar)
                     }
                 }
+                if zChar.uuid == CBUUID(string: "2A19") {
+                    xBatteryCharacteristic = zChar
+                    if zChar.properties.contains(.read) {
+                        peripheral.readValue(for: zChar)
+                    }
+                }
             }
             let sActiveWrite = String((xPrimaryWriteCharacteristic?.uuid.uuidString ?? "AUCUN").prefix(8))
             let sAllWrites = aWriteCharacteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
@@ -827,8 +993,9 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             sGattSummary = "Actif: \(sActiveWrite) | Écr: \(sAllWrites) | Écoute: \(sAllNotifies)"
             if xPrimaryWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
                 bIsConnected = true
-                sStatusMessage = "Lunettes connectées. Utilisez Siri ou le bouton Observer."
+                sStatusMessage = "Lunettes connectées. Testez le bouton gauche ou Siri."
                 appendLog("Prêt -> \(sGattSummary)")
+                startBatteryPollingLoop()
             }
         }
     }
