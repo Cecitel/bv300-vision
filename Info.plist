@@ -35,5 +35,12 @@
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Connexion Bluetooth aux lunettes Blackview BV300 pour prendre une photo et lire sa description vocale.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Accès au réseau Wi-Fi local des lunettes Blackview BV300 pour télécharger les photos haute résolution.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
 </dict>
 </plist>
