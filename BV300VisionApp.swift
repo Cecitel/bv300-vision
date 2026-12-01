@@ -48,6 +48,12 @@ struct LogLineItem: Identifiable, Hashable {
     let sText: String
 }
 
+struct ResolutionProbeCandidate {
+    let sName: String
+    let aInitPayload: [UInt8]
+    let aCapturePayload: [UInt8]
+}
+
 struct ContentView: View {
     @ObservedObject var xController: BV300VisionController
     var body: some View {
@@ -96,7 +102,7 @@ struct ContentView: View {
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    Text("Déclenchement : Simple appui bouton droit des lunettes")
+                    Text(xController.sProbeSummary)
                         .font(.system(size: 17, weight: .heavy))
                         .foregroundColor(.yellow)
                 }
@@ -172,12 +178,21 @@ final class BV300VisionController: NSObject, ObservableObject {
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
     private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
+    private let aResolutionProbes: [ResolutionProbeCandidate] = [
+        ResolutionProbeCandidate(sName: "02_01_F2_2 (08 02 10 02)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x10, 0x02]),
+        ResolutionProbeCandidate(sName: "02_01_F2_1 (08 02 10 01)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x10, 0x01]),
+        ResolutionProbeCandidate(sName: "02_01_F3_2 (08 02 18 02)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x18, 0x02]),
+        ResolutionProbeCandidate(sName: "02_01_V3 (08 03)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x03]),
+        ResolutionProbeCandidate(sName: "02_01_V4 (08 04)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x04]),
+        ResolutionProbeCandidate(sName: "02_00_F2_2 (08 01 10 02)", aInitPayload: [0x08, 0x01, 0x10, 0x02], aCapturePayload: [0x08, 0x02])
+    ]
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
     @Published var bFreezeDisplay: Bool = false
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
+    @Published var sProbeSummary: String = "Sonde résolution : prêt (appui bouton droit)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -195,6 +210,11 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var bReceivingBleImage: Bool = false
     private var bWaitingCameraIdle: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
+    private var bAwaitingProbeErrorOrStream: Bool = false
+    private var bFallbackUsedInCurrentCycle: Bool = false
+    private var iCurrentProbeIndex: Int = 0
+    private var iActiveProbeIndexForCycle: Int = -1
+    private var iWinningProbeIndex: Int? = nil
     private var dCooldownUntil: Date = Date.distantPast
     private var xCameraIdleFallbackTask: Task<Void, Never>?
     private var xProbeTask: Task<Void, Never>?
@@ -204,17 +224,28 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v10.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v11.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
         loadExistingLogFile()
+        updateProbeSummaryLabel()
         configureAudioSessionForGlasses()
         xCentralManager = CBCentralManager(
             delegate: self,
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "fr.cecitel.bv300.bleonly"]
         )
+    }
+
+    private func updateProbeSummaryLabel() {
+        if let iWin = iWinningProbeIndex, iWin < aResolutionProbes.count {
+            sProbeSummary = "Mode HD validé : \(aResolutionProbes[iWin].sName)"
+        } else if iCurrentProbeIndex < aResolutionProbes.count {
+            sProbeSummary = "Prochain essai (\(iCurrentProbeIndex + 1)/\(aResolutionProbes.count)) : \(aResolutionProbes[iCurrentProbeIndex].sName)"
+        } else {
+            sProbeSummary = "Sonde terminée : mode standard 08 02"
+        }
     }
 
     private func loadExistingLogFile() {
@@ -261,12 +292,15 @@ final class BV300VisionController: NSObject, ObservableObject {
         aAllLogsBuffer.removeAll()
         aVisibleLogs.removeAll()
         iTotalLogLines = 0
-        sStatusMessage = "Logs effacés."
-        appendLog("--- NOUVELLE SESSION DE LOGS ---")
+        iCurrentProbeIndex = 0
+        iWinningProbeIndex = nil
+        updateProbeSummaryLabel()
+        sStatusMessage = "Logs et sonde réinitialisés."
+        appendLog("--- NOUVELLE SESSION DE SONDE RÉSOLUTION ---")
     }
 
     func copyAllLogsToClipboard() {
-        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n--- JOURNAL ---\n"
+        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n\(sProbeSummary)\n--- JOURNAL ---\n"
         let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
         UIPasteboard.general.string = sHeader + sDiskLogs
         sStatusMessage = "Logs copiés."
@@ -353,8 +387,26 @@ final class BV300VisionController: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if !Task.isCancelled && self.bWaitingCameraIdle {
                 self.bWaitingCameraIdle = false
-                self.appendLog("Délai capteur écoulé -> lancement séquence IA")
+                self.appendLog("Délai capteur écoulé -> lancement sonde IA")
                 self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
+            }
+        }
+    }
+
+    private func triggerFallbackStandardCapture() {
+        guard bReceivingBleImage, xBleImageBuffer.isEmpty, iReceivedImageChunks == 0, !bFallbackUsedInCurrentCycle else { return }
+        guard let zTargetChar = xPrimaryWriteCharacteristic else { return }
+        bAwaitingProbeErrorOrStream = false
+        bFallbackUsedInCurrentCycle = true
+        xProbeTask?.cancel()
+        appendLog("Bascule immédiate vers commande standard 02 01 [08 02]")
+        let zInitStd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01])
+        let zCapStd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02])
+        xProbeTask = Task {
+            self.writeMoYoungPacket(zInitStd, to: zTargetChar, label: "FALLBACK_02_00")
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty {
+                self.writeMoYoungPacket(zCapStd, to: zTargetChar, label: "FALLBACK_02_01_08_02")
             }
         }
     }
@@ -373,28 +425,58 @@ final class BV300VisionController: NSObject, ObservableObject {
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         bReceivingBleImage = true
+        bAwaitingProbeErrorOrStream = false
+        bFallbackUsedInCurrentCycle = false
         sStatusMessage = "Récupération de la photo..."
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             speakText("Analyse.")
         }
-        let aSequenceSteps: [(String, Data, UInt64)] = [
-            ("MY_02_00_V1", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01]), 450_000_000),
-            ("MY_02_01_V2", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02]), 2_000_000_000),
-            ("MY_02_01_V2_RETRY", buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02]), 2_000_000_000)
-        ]
+        let iSelectedIdx: Int
+        if let iWin = iWinningProbeIndex {
+            iSelectedIdx = iWin
+        } else if iCurrentProbeIndex < aResolutionProbes.count {
+            iSelectedIdx = iCurrentProbeIndex
+            iCurrentProbeIndex += 1
+        } else {
+            iSelectedIdx = -1
+        }
+        iActiveProbeIndexForCycle = iSelectedIdx
+        updateProbeSummaryLabel()
         xProbeTask?.cancel()
-        xProbeTask = Task {
-            for zStep in aSequenceSteps {
-                if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty || self.iReceivedImageChunks > 0 {
-                    break
+        if iSelectedIdx >= 0 {
+            let zProbe = aResolutionProbes[iSelectedIdx]
+            appendLog("Sonde résolution [\(iSelectedIdx + 1)/\(aResolutionProbes.count)] : \(zProbe.sName)")
+            let zInitCmd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: zProbe.aInitPayload)
+            let zCapCmd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: zProbe.aCapturePayload)
+            xProbeTask = Task {
+                self.writeMoYoungPacket(zInitCmd, to: zTargetChar, label: "SONDE_INIT_\(iSelectedIdx + 1)")
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
+                    return
                 }
-                self.writeMoYoungPacket(zStep.1, to: zTargetChar, label: zStep.0)
-                try? await Task.sleep(nanoseconds: zStep.2)
+                self.bAwaitingProbeErrorOrStream = true
+                self.writeMoYoungPacket(zCapCmd, to: zTargetChar, label: "SONDE_CAP_\(iSelectedIdx + 1)")
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty && self.iReceivedImageChunks == 0 {
+                    self.appendLog("Délai sonde dépassé sans flux JPEG -> repli 08 02")
+                    self.triggerFallbackStandardCapture()
+                }
+            }
+        } else {
+            bFallbackUsedInCurrentCycle = true
+            let zInitStd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01])
+            let zCapStd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02])
+            xProbeTask = Task {
+                self.writeMoYoungPacket(zInitStd, to: zTargetChar, label: "MY_02_00_V1")
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty {
+                    self.writeMoYoungPacket(zCapStd, to: zTargetChar, label: "MY_02_01_V2")
+                }
             }
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 14_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
@@ -507,6 +589,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 iReceivedImageChunks = 0
                 sStatusMessage = "Réception de la photo..."
             }
+            bAwaitingProbeErrorOrStream = false
             xProbeTask?.cancel()
             if let zParsed = parseService03ImageChunk(from: zPayload) {
                 if zParsed.iChunkIndex == 1 || xBleImageBuffer.isEmpty {
@@ -553,6 +636,12 @@ final class BV300VisionController: NSObject, ObservableObject {
             appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
         }
 
+        if bService == 0xFF && bCmd == 0x00 && zPayload.count >= 4 && bAwaitingProbeErrorOrStream {
+            appendLog("Sonde rejetée par le firmware (FF 00 non nul) -> repli immédiat")
+            triggerFallbackStandardCapture()
+            return
+        }
+
         if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
             let bStateTag = zPayload[zPayload.startIndex]
             let bStateVal = zPayload[zPayload.startIndex + 1]
@@ -565,7 +654,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             if bStateTag == 0x08 && bStateVal == 0x00 && bWaitingCameraIdle {
                 bWaitingCameraIdle = false
                 xCameraIdleFallbackTask?.cancel()
-                appendLog("Capteur libre (08 00) -> stabilisation 300 ms puis séquence IA...")
+                appendLog("Capteur libre (08 00) -> stabilisation 300 ms puis sonde IA...")
                 Task {
                     try? await Task.sleep(nanoseconds: 300_000_000)
                     if !self.bIsBusy {
@@ -583,6 +672,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         let zRawBuffer = xBleImageBuffer
         let iChunks = iReceivedImageChunks
         bReceivingBleImage = false
+        bAwaitingProbeErrorOrStream = false
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         guard !zRawBuffer.isEmpty else {
@@ -599,11 +689,29 @@ final class BV300VisionController: NSObject, ObservableObject {
             return
         }
         let zCompleteJpeg = zRawBuffer.subdata(in: zSoiRange.lowerBound..<zEoiRange.upperBound)
-        if let zImage = UIImage(data: zCompleteJpeg), let zNormalizedJpeg = zImage.jpegData(compressionQuality: 0.85) {
-            sStatusMessage = "Analyse en cours..."
-            appendLog("JPEG valide (\(Int(zImage.size.width))x\(Int(zImage.size.height)), \(zCompleteJpeg.count) o), envoi serveur...")
+        if let zImage = UIImage(data: zCompleteJpeg) {
+            let iWidth = Int(zImage.size.width * zImage.scale)
+            let iHeight = Int(zImage.size.height * zImage.scale)
+            let sProbeTag: String
+            if bFallbackUsedInCurrentCycle {
+                sProbeTag = "repli standard 08 02"
+            } else if iActiveProbeIndexForCycle >= 0 && iActiveProbeIndexForCycle < aResolutionProbes.count {
+                sProbeTag = aResolutionProbes[iActiveProbeIndexForCycle].sName
+                if iWidth > 640 || iHeight > 360 {
+                    iWinningProbeIndex = iActiveProbeIndexForCycle
+                    updateProbeSummaryLabel()
+                    appendLog("SUCCÈS HD : \(sProbeTag) produit \(iWidth)x\(iHeight) px")
+                }
+            } else {
+                sProbeTag = "standard"
+            }
+            sStatusMessage = "Définition \(iWidth)×\(iHeight) — Analyse..."
+            appendLog("JPEG valide (\(iWidth)x\(iHeight), \(zCompleteJpeg.count) o) [\(sProbeTag)], envoi serveur...")
+            if bSpeakDirectlyOnFinish {
+                speakText("Définition \(iWidth) par \(iHeight).")
+            }
             Task {
-                await uploadPhotoAndFinish(zJpegData: zNormalizedJpeg)
+                await uploadPhotoAndFinish(zJpegData: zCompleteJpeg)
             }
         } else {
             appendLog("Échec décodage UIImage (\(zCompleteJpeg.count) o)")
@@ -709,6 +817,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         xEoiFallbackTask?.cancel()
         bWaitingCameraIdle = false
         bReceivingBleImage = false
+        bAwaitingProbeErrorOrStream = false
         bIsBusy = false
         dCooldownUntil = Date().addingTimeInterval(2.0)
         xBleImageBuffer.removeAll()
