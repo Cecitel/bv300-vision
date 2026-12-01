@@ -3,6 +3,9 @@ import CoreBluetooth
 import AVFoundation
 import UIKit
 import AppIntents
+import NetworkExtension
+import SystemConfiguration.CaptiveNetwork
+import Darwin
 
 @main
 struct BV300VisionApp: App {
@@ -19,12 +22,24 @@ struct BV300VisionApp: App {
 
 struct ObserverEnvironnementIntent: AppIntent {
     static var title: LocalizedStringResource = "Observer"
-    static var description = IntentDescription("Prend une photo via les lunettes Blackview BV300 et lit la description vocale.")
+    static var description = IntentDescription("Prend une photo rapide via Bluetooth sur les lunettes Blackview BV300 et lit la description vocale.")
     static var openAppWhenRun: Bool = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let sResult = await BV300VisionController.xShared.runCaptureForSiriIntent()
+        return .result(dialog: IntentDialog(stringLiteral: sResult))
+    }
+}
+
+struct LireDocumentHdIntent: AppIntent {
+    static var title: LocalizedStringResource = "Lire un document"
+    static var description = IntentDescription("Récupère la photo haute résolution 3280 par 2464 via le Wi-Fi des lunettes Blackview BV300 pour une lecture précise des textes.")
+    static var openAppWhenRun: Bool = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let sResult = await BV300VisionController.xShared.runHdWifiOcrForSiriIntent()
         return .result(dialog: IntentDialog(stringLiteral: sResult))
     }
 }
@@ -40,18 +55,22 @@ struct BV300ShortcutsProvider: AppShortcutsProvider {
             shortTitle: "Observer",
             systemImageName: "eyeglasses"
         )
+        AppShortcut(
+            intent: LireDocumentHdIntent(),
+            phrases: [
+                "Lire un document avec \(.applicationName)",
+                "Mode lecture avec \(.applicationName)",
+                "OCR haute résolution avec \(.applicationName)"
+            ],
+            shortTitle: "Lire un document HD",
+            systemImageName: "doc.text.viewfinder"
+        )
     }
 }
 
 struct LogLineItem: Identifiable, Hashable {
     let id = UUID()
     let sText: String
-}
-
-struct ResolutionProbeCandidate {
-    let sName: String
-    let aInitPayload: [UInt8]
-    let aCapturePayload: [UInt8]
 }
 
 struct ContentView: View {
@@ -75,6 +94,19 @@ struct ContentView: View {
                             .stroke(Color.yellow, lineWidth: 3)
                     )
                     .cornerRadius(12)
+                Button(action: {
+                    Task {
+                        await xController.fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: true)
+                    }
+                }) {
+                    Text("LIRE DOCUMENT HD (WI-FI)")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 66)
+                        .background(Color(red: 0.2, green: 1.0, blue: 0.4))
+                        .cornerRadius(12)
+                }
+                .disabled(xController.bIsBusy || !xController.bIsConnected)
                 if !xController.sLastDescription.isEmpty {
                     Text(xController.sLastDescription)
                         .font(.system(size: 22, weight: .bold))
@@ -102,8 +134,8 @@ struct ContentView: View {
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    Text(xController.sProbeSummary)
-                        .font(.system(size: 17, weight: .heavy))
+                    Text("Bouton droit : analyse rapide | Siri : « Lire un document »")
+                        .font(.system(size: 16, weight: .heavy))
                         .foregroundColor(.yellow)
                 }
                 .padding(14)
@@ -178,21 +210,12 @@ final class BV300VisionController: NSObject, ObservableObject {
     private let sServerUrl: String = "https://www.cecitel.fr/bv300/analyse-bv300.php"
     private let sApiToken: String = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
     private let aDeviceNamePrefixes: [String] = ["BV300", "HeyCyan", "DA_ECHO", "MoYoung", "Glass"]
-    private let aResolutionProbes: [ResolutionProbeCandidate] = [
-        ResolutionProbeCandidate(sName: "02_01_F2_2 (08 02 10 02)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x10, 0x02]),
-        ResolutionProbeCandidate(sName: "02_01_F2_1 (08 02 10 01)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x10, 0x01]),
-        ResolutionProbeCandidate(sName: "02_01_F3_2 (08 02 18 02)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x02, 0x18, 0x02]),
-        ResolutionProbeCandidate(sName: "02_01_V3 (08 03)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x03]),
-        ResolutionProbeCandidate(sName: "02_01_V4 (08 04)", aInitPayload: [0x08, 0x01], aCapturePayload: [0x08, 0x04]),
-        ResolutionProbeCandidate(sName: "02_00_F2_2 (08 01 10 02)", aInitPayload: [0x08, 0x01, 0x10, 0x02], aCapturePayload: [0x08, 0x02])
-    ]
     @Published var bIsConnected: Bool = false
     @Published var bIsBusy: Bool = false
     @Published var bFreezeDisplay: Bool = false
     @Published var iTotalLogLines: Int = 0
     @Published var sStatusMessage: String = "Recherche des lunettes..."
     @Published var sGattSummary: String = "Canaux : en attente..."
-    @Published var sProbeSummary: String = "Sonde résolution : prêt (appui bouton droit)"
     @Published var sLastDescription: String = ""
     @Published var aVisibleLogs: [LogLineItem] = []
     private var aAllLogsBuffer: [LogLineItem] = []
@@ -200,6 +223,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private let xTimeFormatter: DateFormatter
     private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
+    private var sConnectedPeripheralName: String = ""
     private var aWriteCharacteristics: [CBCharacteristic] = []
     private var xPrimaryWriteCharacteristic: CBCharacteristic?
     private var aNotifyCharacteristics: [CBCharacteristic] = []
@@ -210,12 +234,10 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var bReceivingBleImage: Bool = false
     private var bWaitingCameraIdle: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
-    private var bAwaitingProbeErrorOrStream: Bool = false
-    private var bFallbackUsedInCurrentCycle: Bool = false
-    private var iCurrentProbeIndex: Int = 0
-    private var iActiveProbeIndexForCycle: Int = -1
-    private var iWinningProbeIndex: Int? = nil
     private var dCooldownUntil: Date = Date.distantPast
+    private var dLastHardwarePhotoDate: Date = Date.distantPast
+    private var sDetectedWifiSsid: String = ""
+    private var sDetectedWifiPassword: String = ""
     private var xCameraIdleFallbackTask: Task<Void, Never>?
     private var xProbeTask: Task<Void, Never>?
     private var xTimeoutTask: Task<Void, Never>?
@@ -224,28 +246,17 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v11.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v12.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
         loadExistingLogFile()
-        updateProbeSummaryLabel()
         configureAudioSessionForGlasses()
         xCentralManager = CBCentralManager(
             delegate: self,
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "fr.cecitel.bv300.bleonly"]
         )
-    }
-
-    private func updateProbeSummaryLabel() {
-        if let iWin = iWinningProbeIndex, iWin < aResolutionProbes.count {
-            sProbeSummary = "Mode HD validé : \(aResolutionProbes[iWin].sName)"
-        } else if iCurrentProbeIndex < aResolutionProbes.count {
-            sProbeSummary = "Prochain essai (\(iCurrentProbeIndex + 1)/\(aResolutionProbes.count)) : \(aResolutionProbes[iCurrentProbeIndex].sName)"
-        } else {
-            sProbeSummary = "Sonde terminée : mode standard 08 02"
-        }
     }
 
     private func loadExistingLogFile() {
@@ -292,15 +303,12 @@ final class BV300VisionController: NSObject, ObservableObject {
         aAllLogsBuffer.removeAll()
         aVisibleLogs.removeAll()
         iTotalLogLines = 0
-        iCurrentProbeIndex = 0
-        iWinningProbeIndex = nil
-        updateProbeSummaryLabel()
-        sStatusMessage = "Logs et sonde réinitialisés."
-        appendLog("--- NOUVELLE SESSION DE SONDE RÉSOLUTION ---")
+        sStatusMessage = "Logs effacés."
+        appendLog("--- NOUVELLE SESSION DE LOGS ---")
     }
 
     func copyAllLogsToClipboard() {
-        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n\(sProbeSummary)\n--- JOURNAL ---\n"
+        let sHeader = "=== RAPPORT DIAGNOSTIC CÉCITEL VISION ===\nÉtat : \(sStatusMessage)\n\(sGattSummary)\n--- JOURNAL ---\n"
         let sDiskLogs = (try? String(contentsOf: xLogFileUrl, encoding: .utf8)) ?? aAllLogsBuffer.map { $0.sText }.joined(separator: "\n")
         UIPasteboard.general.string = sHeader + sDiskLogs
         sStatusMessage = "Logs copiés."
@@ -354,6 +362,25 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
+    func runHdWifiOcrForSiriIntent() async -> String {
+        if bIsBusy || bWaitingCameraIdle {
+            return "Une analyse est déjà en cours."
+        }
+        if !bIsConnected {
+            startBluetooth()
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !bIsConnected {
+                return "Les lunettes ne sont pas connectées."
+            }
+        }
+        return await withCheckedContinuation { zContinuation in
+            xIntentContinuation = zContinuation
+            Task {
+                await fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: false)
+            }
+        }
+    }
+
     private func buildMoYoungPacket(service bService: UInt8, cmd bCmd: UInt8, payload aPayload: [UInt8] = []) -> Data {
         let iLen = UInt16(aPayload.count)
         var aFrame: [UInt8] = [
@@ -379,6 +406,7 @@ final class BV300VisionController: NSObject, ObservableObject {
     private func scheduleCaptureAfterCameraReady() {
         guard bIsConnected, !bIsBusy, !bWaitingCameraIdle, Date() >= dCooldownUntil else { return }
         bWaitingCameraIdle = true
+        dLastHardwarePhotoDate = Date()
         sStatusMessage = "Capture en cours..."
         appendLog("Simple appui bouton droit détecté -> attente fin capteur (08 00)...")
         speakText("Analyse.")
@@ -387,26 +415,8 @@ final class BV300VisionController: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if !Task.isCancelled && self.bWaitingCameraIdle {
                 self.bWaitingCameraIdle = false
-                self.appendLog("Délai capteur écoulé -> lancement sonde IA")
+                self.appendLog("Délai capteur écoulé -> lancement transfert BLE")
                 self.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: true)
-            }
-        }
-    }
-
-    private func triggerFallbackStandardCapture() {
-        guard bReceivingBleImage, xBleImageBuffer.isEmpty, iReceivedImageChunks == 0, !bFallbackUsedInCurrentCycle else { return }
-        guard let zTargetChar = xPrimaryWriteCharacteristic else { return }
-        bAwaitingProbeErrorOrStream = false
-        bFallbackUsedInCurrentCycle = true
-        xProbeTask?.cancel()
-        appendLog("Bascule immédiate vers commande standard 02 01 [08 02]")
-        let zInitStd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01])
-        let zCapStd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02])
-        xProbeTask = Task {
-            self.writeMoYoungPacket(zInitStd, to: zTargetChar, label: "FALLBACK_02_00")
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty {
-                self.writeMoYoungPacket(zCapStd, to: zTargetChar, label: "FALLBACK_02_01_08_02")
             }
         }
     }
@@ -425,63 +435,269 @@ final class BV300VisionController: NSObject, ObservableObject {
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         bReceivingBleImage = true
-        bAwaitingProbeErrorOrStream = false
-        bFallbackUsedInCurrentCycle = false
         sStatusMessage = "Récupération de la photo..."
         if bSpeakResultDirectly && !bAlreadyAnnounced {
             speakText("Analyse.")
         }
-        let iSelectedIdx: Int
-        if let iWin = iWinningProbeIndex {
-            iSelectedIdx = iWin
-        } else if iCurrentProbeIndex < aResolutionProbes.count {
-            iSelectedIdx = iCurrentProbeIndex
-            iCurrentProbeIndex += 1
-        } else {
-            iSelectedIdx = -1
-        }
-        iActiveProbeIndexForCycle = iSelectedIdx
-        updateProbeSummaryLabel()
+        let zInitCmd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01])
+        let zCapCmd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02])
         xProbeTask?.cancel()
-        if iSelectedIdx >= 0 {
-            let zProbe = aResolutionProbes[iSelectedIdx]
-            appendLog("Sonde résolution [\(iSelectedIdx + 1)/\(aResolutionProbes.count)] : \(zProbe.sName)")
-            let zInitCmd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: zProbe.aInitPayload)
-            let zCapCmd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: zProbe.aCapturePayload)
-            xProbeTask = Task {
-                self.writeMoYoungPacket(zInitCmd, to: zTargetChar, label: "SONDE_INIT_\(iSelectedIdx + 1)")
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                if Task.isCancelled || !self.bReceivingBleImage || !self.xBleImageBuffer.isEmpty {
-                    return
-                }
-                self.bAwaitingProbeErrorOrStream = true
-                self.writeMoYoungPacket(zCapCmd, to: zTargetChar, label: "SONDE_CAP_\(iSelectedIdx + 1)")
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty && self.iReceivedImageChunks == 0 {
-                    self.appendLog("Délai sonde dépassé sans flux JPEG -> repli 08 02")
-                    self.triggerFallbackStandardCapture()
-                }
-            }
-        } else {
-            bFallbackUsedInCurrentCycle = true
-            let zInitStd = buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x01])
-            let zCapStd = buildMoYoungPacket(service: 0x02, cmd: 0x01, payload: [0x08, 0x02])
-            xProbeTask = Task {
-                self.writeMoYoungPacket(zInitStd, to: zTargetChar, label: "MY_02_00_V1")
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty {
-                    self.writeMoYoungPacket(zCapStd, to: zTargetChar, label: "MY_02_01_V2")
-                }
+        xProbeTask = Task {
+            self.writeMoYoungPacket(zInitCmd, to: zTargetChar, label: "MY_02_00_V1")
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if !Task.isCancelled && self.bReceivingBleImage && self.xBleImageBuffer.isEmpty {
+                self.writeMoYoungPacket(zCapCmd, to: zTargetChar, label: "MY_02_01_V2")
             }
         }
         xTimeoutTask?.cancel()
         xTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 14_000_000_000)
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
             if !Task.isCancelled && self.bReceivingBleImage {
                 self.appendLog("Timeout : \(self.iReceivedImageChunks) paquets / \(self.xBleImageBuffer.count) octets reçus")
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
             }
         }
+    }
+
+    func fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: Bool) async {
+        guard bIsConnected, !bIsBusy else { return }
+        guard let zTargetChar = xPrimaryWriteCharacteristic else {
+            finishCurrentCycle(with: "Lunettes non connectées.")
+            return
+        }
+        bWaitingCameraIdle = false
+        xCameraIdleFallbackTask?.cancel()
+        xProbeTask?.cancel()
+        xTimeoutTask?.cancel()
+        xEoiFallbackTask?.cancel()
+        bIsBusy = true
+        bReceivingBleImage = false
+        bSpeakDirectlyOnFinish = bSpeakResultDirectly
+        sStatusMessage = "Activation Wi-Fi des lunettes..."
+        appendLog("--- DÉMARRAGE MODE OCR HAUTE RÉSOLUTION WI-FI ---")
+        if bSpeakResultDirectly {
+            speakText("Activation du Wi-Fi haute résolution.")
+        }
+        if Date().timeIntervalSince(dLastHardwarePhotoDate) > 15.0 {
+            appendLog("Prise préalable d'une photo HD matérielle...")
+            writeMoYoungPacket(buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x00]), to: zTargetChar, label: "HD_SHUTTER")
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+        }
+        let aWifiTriggerPackets: [(String, Data)] = [
+            ("WIFI_02_03", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01])),
+            ("WIFI_02_04", buildMoYoungPacket(service: 0x02, cmd: 0x04, payload: [0x08, 0x01])),
+            ("WIFI_02_00_V3", buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x03])),
+            ("WIFI_01_07", buildMoYoungPacket(service: 0x01, cmd: 0x07, payload: [0x08, 0x01]))
+        ]
+        for zPkt in aWifiTriggerPackets {
+            if !sDetectedWifiSsid.isEmpty {
+                break
+            }
+            writeMoYoungPacket(zPkt.1, to: zTargetChar, label: zPkt.0)
+            try? await Task.sleep(nanoseconds: 650_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        let aCandidateSsids = buildCandidateWifiSsids()
+        let aCandidatePasswords = buildCandidateWifiPasswords()
+        var sJoinedSsid: String? = nil
+        sStatusMessage = "Connexion Wi-Fi lunettes..."
+        appendLog("Candidats SSID : \(aCandidateSsids.joined(separator: ", "))")
+        outerLoop: for sSsid in aCandidateSsids {
+            for sPass in aCandidatePasswords {
+                appendLog("Tentative connexion Wi-Fi : \(sSsid)")
+                let bJoined = await applyHotspotConfiguration(ssid: sSsid, passphrase: sPass)
+                if bJoined {
+                    sJoinedSsid = sSsid
+                    appendLog("Connecté au Wi-Fi : \(sSsid)")
+                    break outerLoop
+                }
+            }
+        }
+        guard let sActiveSsid = sJoinedSsid else {
+            appendLog("Échec connexion automatique au Wi-Fi des lunettes")
+            finishCurrentCycle(with: "Impossible de joindre le Wi-Fi des lunettes. Vérifiez la capacité Hotspot Configuration dans Xcode.")
+            return
+        }
+        defer {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sActiveSsid)
+            appendLog("Configuration Wi-Fi \(sActiveSsid) libérée (retour Internet)")
+        }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        sStatusMessage = "Téléchargement photo 3280×2464..."
+        guard let zHdJpegData = await downloadLatestJpegFromGlassesHttp() else {
+            finishCurrentCycle(with: "Aucune photo haute résolution trouvée sur le serveur Wi-Fi des lunettes.")
+            return
+        }
+        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sActiveSsid)
+        appendLog("Attente bascule vers réseau Internet (4G/Wi-Fi)...")
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        if let zImage = UIImage(data: zHdJpegData) {
+            let iW = Int(zImage.size.width * zImage.scale)
+            let iH = Int(zImage.size.height * zImage.scale)
+            sStatusMessage = "Analyse HD \(iW)×\(iH)..."
+            appendLog("Photo HD prête : \(iW)x\(iH) px (\(zHdJpegData.count) octets)")
+            if bSpeakResultDirectly {
+                speakText("Photo haute résolution reçue, analyse en cours.")
+            }
+        }
+        await uploadPhotoAndFinish(zJpegData: zHdJpegData, bIsOcrMode: true)
+    }
+
+    private func buildCandidateWifiSsids() -> [String] {
+        var aList: [String] = []
+        if !sDetectedWifiSsid.isEmpty {
+            aList.append(sDetectedWifiSsid)
+        }
+        let sCleanName = sConnectedPeripheralName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sCleanName.isEmpty && !aList.contains(sCleanName) {
+            aList.append(sCleanName)
+        }
+        for sFallback in ["BV300", "HeyCyan", "Glass_AP", "AI_Glass"] {
+            if !aList.contains(sFallback) {
+                aList.append(sFallback)
+            }
+        }
+        return aList
+    }
+
+    private func buildCandidateWifiPasswords() -> [String] {
+        var aList: [String] = []
+        if !sDetectedWifiPassword.isEmpty {
+            aList.append(sDetectedWifiPassword)
+        }
+        for sPass in ["12345678", "123456789", "00000000", ""] {
+            if !aList.contains(sPass) {
+                aList.append(sPass)
+            }
+        }
+        return aList
+    }
+
+    private func applyHotspotConfiguration(ssid sSsid: String, passphrase sPassphrase: String) async -> Bool {
+        let zConfig: NEHotspotConfiguration
+        if sPassphrase.isEmpty {
+            zConfig = NEHotspotConfiguration(ssid: sSsid)
+        } else {
+            zConfig = NEHotspotConfiguration(ssid: sSsid, passphrase: sPassphrase, isWEP: false)
+        }
+        zConfig.joinOnce = true
+        return await withCheckedContinuation { zContinuation in
+            NEHotspotConfigurationManager.shared.apply(zConfig) { zError in
+                if let zErr = zError {
+                    let iCode = (zErr as NSError).code
+                    if iCode == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        zContinuation.resume(returning: true)
+                    } else {
+                        self.appendLog("Hotspot \(sSsid) erreur (\(iCode)) : \(zErr.localizedDescription)")
+                        zContinuation.resume(returning: false)
+                    }
+                } else {
+                    zContinuation.resume(returning: true)
+                }
+            }
+        }
+    }
+
+    private func detectWifiGatewayIp() -> String? {
+        var pIfAddrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pIfAddrs) == 0, let pFirst = pIfAddrs else { return nil }
+        defer { freeifaddrs(pIfAddrs) }
+        var pCurrent: UnsafeMutablePointer<ifaddrs>? = pFirst
+        while let pAddr = pCurrent {
+            let zInterface = pAddr.pointee
+            if let pSockAddr = zInterface.ifa_addr, pSockAddr.pointee.sa_family == UInt8(AF_INET) {
+                let sIfName = String(cString: zInterface.ifa_name)
+                if sIfName == "en0" {
+                    var aHostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(pSockAddr, socklen_t(pSockAddr.pointee.sa_len), &aHostBuffer, socklen_t(aHostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let sIp = String(cString: aHostBuffer)
+                        let aOctets = sIp.components(separatedBy: ".")
+                        if aOctets.count == 4 {
+                            return "\(aOctets[0]).\(aOctets[1]).\(aOctets[2]).1"
+                        }
+                    }
+                }
+            }
+            pCurrent = zInterface.ifa_next
+        }
+        return nil
+    }
+
+    private func downloadLatestJpegFromGlassesHttp() async -> Data? {
+        var aBaseHosts: [String] = []
+        if let sGateway = detectWifiGatewayIp() {
+            appendLog("Passerelle Wi-Fi en0 détectée : http://\(sGateway)")
+            aBaseHosts.append("http://\(sGateway)")
+        }
+        for sDefaultHost in ["http://192.168.43.1", "http://192.168.42.1", "http://192.168.1.1", "http://192.168.0.1"] {
+            if !aBaseHosts.contains(sDefaultHost) {
+                aBaseHosts.append(sDefaultHost)
+            }
+        }
+        let aPaths = ["/", "/files/", "/DCIM/", "/DCIM/100MEDIA/", "/DCIM/PHOTO/", "/photo/", "/media/", "/api/files"]
+        let zConfig = URLSessionConfiguration.ephemeral
+        zConfig.timeoutIntervalForRequest = 4.0
+        zConfig.timeoutIntervalForResource = 12.0
+        let zSession = URLSession(configuration: zConfig)
+        for sHost in aBaseHosts {
+            for sPath in aPaths {
+                guard let zDirUrl = URL(string: sHost + sPath) else { continue }
+                guard let (zData, zResp) = try? await zSession.data(from: zDirUrl),
+                      let zHttp = zResp as? HTTPURLResponse,
+                      zHttp.statusCode == 200 else { continue }
+                let sBody = String(data: zData, encoding: .utf8) ?? ""
+                appendLog("Serveur HTTP trouvé : \(zDirUrl.absoluteString) (\(zData.count) o)")
+                let aJpgLinks = extractJpgUrls(from: sBody, baseUrl: zDirUrl)
+                if let zLatestUrl = aJpgLinks.last {
+                    appendLog("Téléchargement JPEG HD : \(zLatestUrl.absoluteString)")
+                    if let (zImgData, zImgResp) = try? await zSession.data(from: zLatestUrl),
+                       let zImgHttp = zImgResp as? HTTPURLResponse,
+                       zImgHttp.statusCode == 200,
+                       zImgData.count > 10_000 {
+                        return zImgData
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractJpgUrls(from sContent: String, baseUrl zBaseUrl: URL) -> [URL] {
+        var aFound: [URL] = []
+        let sPattern = #"([A-Za-z0-9_./-]+\.(?:jpg|jpeg|JPG|JPEG))"#
+        guard let zRegex = try? NSRegularExpression(pattern: sPattern) else { return [] }
+        let zRange = NSRange(sContent.startIndex..<sContent.endIndex, in: sContent)
+        let aMatches = zRegex.matches(in: sContent, range: zRange)
+        for zMatch in aMatches {
+            if let rGroup = Range(zMatch.range(at: 1), in: sContent) {
+                let sRel = String(sContent[rGroup])
+                if let zResolved = URL(string: sRel, relativeTo: zBaseUrl)?.absoluteURL {
+                    if !aFound.contains(zResolved) {
+                        aFound.append(zResolved)
+                    }
+                }
+            }
+        }
+        return aFound.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func extractAsciiTokens(from zData: Data) -> [String] {
+        var aTokens: [String] = []
+        var aCurrent: [UInt8] = []
+        for bByte in zData {
+            if bByte >= 33 && bByte <= 126 {
+                aCurrent.append(bByte)
+            } else {
+                if aCurrent.count >= 4, let sStr = String(bytes: aCurrent, encoding: .ascii) {
+                    aTokens.append(sStr)
+                }
+                aCurrent.removeAll()
+            }
+        }
+        if aCurrent.count >= 4, let sStr = String(bytes: aCurrent, encoding: .ascii) {
+            aTokens.append(sStr)
+        }
+        return aTokens
     }
 
     private func readProtobufVarint(from zData: Data, at iOffset: inout Int) -> UInt64? {
@@ -575,11 +791,9 @@ final class BV300VisionController: NSObject, ObservableObject {
         let bCmd = zFrame[iBase + 5]
         let zPayload = zFrame.subdata(in: (iBase + 6)..<zFrame.endIndex)
         let sHex = zFrame.map { String(format: "%02X", $0) }.joined(separator: " ")
-
         if bService == 0x01 && bCmd == 0x01 {
             return
         }
-
         if bService == 0x03 && bCmd == 0x02 {
             if !bReceivingBleImage {
                 bIsBusy = true
@@ -589,7 +803,6 @@ final class BV300VisionController: NSObject, ObservableObject {
                 iReceivedImageChunks = 0
                 sStatusMessage = "Réception de la photo..."
             }
-            bAwaitingProbeErrorOrStream = false
             xProbeTask?.cancel()
             if let zParsed = parseService03ImageChunk(from: zPayload) {
                 if zParsed.iChunkIndex == 1 || xBleImageBuffer.isEmpty {
@@ -617,13 +830,23 @@ final class BV300VisionController: NSObject, ObservableObject {
             }
             return
         }
-
         if bService == 0x03 && bCmd == 0x03 {
             appendLog("Fin flux JPEG confirmée [03 03] : \(iReceivedImageChunks) paquets (\(xBleImageBuffer.count) octets)")
             finalizeReceivedBleJpeg()
             return
         }
-
+        if bService != 0xFF && !zPayload.isEmpty {
+            let aTokens = extractAsciiTokens(from: zPayload)
+            if !aTokens.isEmpty {
+                appendLog("Chaînes Wi-Fi détectées [\(String(format: "%02X:%02X", bService, bCmd))] : \(aTokens.joined(separator: " | "))")
+                if let sFirst = aTokens.first {
+                    sDetectedWifiSsid = sFirst
+                }
+                if aTokens.count >= 2 {
+                    sDetectedWifiPassword = aTokens[1]
+                }
+            }
+        }
         if bService == 0xFF && bCmd == 0x00 && zPayload.count > 4 {
             let zMsgData = zPayload.subdata(in: (zPayload.startIndex + 4)..<zPayload.endIndex)
             let sAscii = String(bytes: zMsgData.filter { $0 >= 32 && $0 <= 126 }, encoding: .ascii) ?? ""
@@ -635,13 +858,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         } else {
             appendLog("Trame [\(sCharUuid)] S:\(String(format: "%02X", bService)) C:\(String(format: "%02X", bCmd)) (\(zFrame.count) o) : \(sHex)")
         }
-
-        if bService == 0xFF && bCmd == 0x00 && zPayload.count >= 4 && bAwaitingProbeErrorOrStream {
-            appendLog("Sonde rejetée par le firmware (FF 00 non nul) -> repli immédiat")
-            triggerFallbackStandardCapture()
-            return
-        }
-
         if bService == 0x01 && bCmd == 0x09 && zPayload.count >= 2 {
             let bStateTag = zPayload[zPayload.startIndex]
             let bStateVal = zPayload[zPayload.startIndex + 1]
@@ -654,7 +870,7 @@ final class BV300VisionController: NSObject, ObservableObject {
             if bStateTag == 0x08 && bStateVal == 0x00 && bWaitingCameraIdle {
                 bWaitingCameraIdle = false
                 xCameraIdleFallbackTask?.cancel()
-                appendLog("Capteur libre (08 00) -> stabilisation 300 ms puis sonde IA...")
+                appendLog("Capteur libre (08 00) -> stabilisation 300 ms puis transfert BLE...")
                 Task {
                     try? await Task.sleep(nanoseconds: 300_000_000)
                     if !self.bIsBusy {
@@ -672,7 +888,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         let zRawBuffer = xBleImageBuffer
         let iChunks = iReceivedImageChunks
         bReceivingBleImage = false
-        bAwaitingProbeErrorOrStream = false
         xBleImageBuffer.removeAll()
         iReceivedImageChunks = 0
         guard !zRawBuffer.isEmpty else {
@@ -690,28 +905,12 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
         let zCompleteJpeg = zRawBuffer.subdata(in: zSoiRange.lowerBound..<zEoiRange.upperBound)
         if let zImage = UIImage(data: zCompleteJpeg) {
-            let iWidth = Int(zImage.size.width * zImage.scale)
-            let iHeight = Int(zImage.size.height * zImage.scale)
-            let sProbeTag: String
-            if bFallbackUsedInCurrentCycle {
-                sProbeTag = "repli standard 08 02"
-            } else if iActiveProbeIndexForCycle >= 0 && iActiveProbeIndexForCycle < aResolutionProbes.count {
-                sProbeTag = aResolutionProbes[iActiveProbeIndexForCycle].sName
-                if iWidth > 640 || iHeight > 360 {
-                    iWinningProbeIndex = iActiveProbeIndexForCycle
-                    updateProbeSummaryLabel()
-                    appendLog("SUCCÈS HD : \(sProbeTag) produit \(iWidth)x\(iHeight) px")
-                }
-            } else {
-                sProbeTag = "standard"
-            }
-            sStatusMessage = "Définition \(iWidth)×\(iHeight) — Analyse..."
-            appendLog("JPEG valide (\(iWidth)x\(iHeight), \(zCompleteJpeg.count) o) [\(sProbeTag)], envoi serveur...")
-            if bSpeakDirectlyOnFinish {
-                speakText("Définition \(iWidth) par \(iHeight).")
-            }
+            let iW = Int(zImage.size.width * zImage.scale)
+            let iH = Int(zImage.size.height * zImage.scale)
+            sStatusMessage = "Analyse en cours..."
+            appendLog("JPEG BLE valide (\(iW)x\(iH), \(zCompleteJpeg.count) o), envoi serveur...")
             Task {
-                await uploadPhotoAndFinish(zJpegData: zCompleteJpeg)
+                await uploadPhotoAndFinish(zJpegData: zCompleteJpeg, bIsOcrMode: false)
             }
         } else {
             appendLog("Échec décodage UIImage (\(zCompleteJpeg.count) o)")
@@ -757,7 +956,7 @@ final class BV300VisionController: NSObject, ObservableObject {
         return nil
     }
 
-    private func uploadPhotoAndFinish(zJpegData: Data, iAttempt: Int = 1) async {
+    private func uploadPhotoAndFinish(zJpegData: Data, bIsOcrMode: Bool, iAttempt: Int = 1) async {
         guard let zUrl = URL(string: sServerUrl) else {
             finishCurrentCycle(with: "Adresse serveur invalide.")
             return
@@ -765,10 +964,13 @@ final class BV300VisionController: NSObject, ObservableObject {
         let sBoundary = "Boundary-\(UUID().uuidString)"
         var zRequest = URLRequest(url: zUrl)
         zRequest.httpMethod = "POST"
-        zRequest.timeoutInterval = 25
+        zRequest.timeoutInterval = 30
         zRequest.setValue("Bearer \(sApiToken)", forHTTPHeaderField: "Authorization")
         zRequest.setValue("multipart/form-data; boundary=\(sBoundary)", forHTTPHeaderField: "Content-Type")
         var zBody = Data()
+        zBody.append("--\(sBoundary)\r\n".data(using: .utf8)!)
+        zBody.append("Content-Disposition: form-data; name=\"mode\"\r\n\r\n".data(using: .utf8)!)
+        zBody.append((bIsOcrMode ? "ocr\r\n" : "standard\r\n").data(using: .utf8)!)
         zBody.append("--\(sBoundary)\r\n".data(using: .utf8)!)
         zBody.append("Content-Disposition: form-data; name=\"photo\"; filename=\"bv300.jpg\"\r\n".data(using: .utf8)!)
         zBody.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
@@ -791,7 +993,7 @@ final class BV300VisionController: NSObject, ObservableObject {
                 if iAttempt < 2 {
                     appendLog("Réponse serveur vide (0 o) -> nouvelle tentative envoi photo...")
                     try? await Task.sleep(nanoseconds: 800_000_000)
-                    await uploadPhotoAndFinish(zJpegData: zJpegData, iAttempt: iAttempt + 1)
+                    await uploadPhotoAndFinish(zJpegData: zJpegData, bIsOcrMode: bIsOcrMode, iAttempt: iAttempt + 1)
                     return
                 }
                 finishCurrentCycle(with: "Le serveur n'a renvoyé aucune description.")
@@ -817,7 +1019,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         xEoiFallbackTask?.cancel()
         bWaitingCameraIdle = false
         bReceivingBleImage = false
-        bAwaitingProbeErrorOrStream = false
         bIsBusy = false
         dCooldownUntil = Date().addingTimeInterval(2.0)
         xBleImageBuffer.removeAll()
@@ -838,6 +1039,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
               let zRestored = aPeripherals.first else { return }
         Task { @MainActor in
             xPeripheral = zRestored
+            sConnectedPeripheralName = zRestored.name ?? ""
             zRestored.delegate = self
             if zRestored.state == .connected {
                 zRestored.discoverServices(nil)
@@ -864,6 +1066,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             }
             guard bMatches else { return }
             appendLog("Lunettes trouvées : \(sName)")
+            sConnectedPeripheralName = sName
             xCentralManager.stopScan()
             xPeripheral = peripheral
             peripheral.delegate = self
