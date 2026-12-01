@@ -3,8 +3,6 @@ import CoreBluetooth
 import AVFoundation
 import UIKit
 import AppIntents
-import NetworkExtension
-import Darwin
 
 @main
 struct BV300VisionApp: App {
@@ -21,24 +19,12 @@ struct BV300VisionApp: App {
 
 struct ObserverEnvironnementIntent: AppIntent {
     static var title: LocalizedStringResource = "Observer"
-    static var description = IntentDescription("Prend une photo rapide via Bluetooth sur les lunettes Blackview BV300 et lit la description vocale.")
+    static var description = IntentDescription("Prend une photo via les lunettes Blackview BV300 sans remplir leur mémoire et lit la description vocale.")
     static var openAppWhenRun: Bool = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let sResult = await BV300VisionController.xShared.runCaptureForSiriIntent()
-        return .result(dialog: IntentDialog(stringLiteral: sResult))
-    }
-}
-
-struct LireDocumentHdIntent: AppIntent {
-    static var title: LocalizedStringResource = "Lire un document"
-    static var description = IntentDescription("Récupère la photo haute résolution 3280 par 2464 via le Wi-Fi des lunettes Blackview BV300 pour une lecture précise des textes.")
-    static var openAppWhenRun: Bool = true
-    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let sResult = await BV300VisionController.xShared.runHdWifiOcrForSiriIntent()
         return .result(dialog: IntentDialog(stringLiteral: sResult))
     }
 }
@@ -53,16 +39,6 @@ struct BV300ShortcutsProvider: AppShortcutsProvider {
             ],
             shortTitle: "Observer",
             systemImageName: "eyeglasses"
-        )
-        AppShortcut(
-            intent: LireDocumentHdIntent(),
-            phrases: [
-                "Lire un document avec \(.applicationName)",
-                "Mode lecture avec \(.applicationName)",
-                "OCR haute résolution avec \(.applicationName)"
-            ],
-            shortTitle: "Lire un document HD",
-            systemImageName: "doc.text.viewfinder"
         )
     }
 }
@@ -94,11 +70,9 @@ struct ContentView: View {
                     )
                     .cornerRadius(12)
                 Button(action: {
-                    Task {
-                        await xController.fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: true)
-                    }
+                    xController.captureAndAnalyzeViaBle(bSpeakResultDirectly: true, bAlreadyAnnounced: false)
                 }) {
-                    Text("LIRE DOCUMENT HD (WI-FI)")
+                    Text("OBSERVER (SANS MÉMOIRE)")
                         .font(.system(size: 22, weight: .heavy))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 66)
@@ -133,7 +107,7 @@ struct ContentView: View {
                     Text(xController.sGattSummary)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.4))
-                    Text("Bouton droit : analyse rapide | Siri : « Lire un document »")
+                    Text("Siri « Observer avec Cécitel Vision » : 0 photo stockée sur les lunettes")
                         .font(.system(size: 16, weight: .heavy))
                         .foregroundColor(.yellow)
                 }
@@ -222,7 +196,6 @@ final class BV300VisionController: NSObject, ObservableObject {
     private let xTimeFormatter: DateFormatter
     private var xCentralManager: CBCentralManager!
     private var xPeripheral: CBPeripheral?
-    private var sConnectedPeripheralName: String = ""
     private var aWriteCharacteristics: [CBCharacteristic] = []
     private var xPrimaryWriteCharacteristic: CBCharacteristic?
     private var aNotifyCharacteristics: [CBCharacteristic] = []
@@ -234,9 +207,6 @@ final class BV300VisionController: NSObject, ObservableObject {
     private var bWaitingCameraIdle: Bool = false
     private var bSpeakDirectlyOnFinish: Bool = true
     private var dCooldownUntil: Date = Date.distantPast
-    private var dLastHardwarePhotoDate: Date = Date.distantPast
-    private var sDetectedWifiSsid: String = ""
-    private var sDetectedWifiPassword: String = ""
     private var xCameraIdleFallbackTask: Task<Void, Never>?
     private var xProbeTask: Task<Void, Never>?
     private var xTimeoutTask: Task<Void, Never>?
@@ -245,7 +215,7 @@ final class BV300VisionController: NSObject, ObservableObject {
 
     override init() {
         let zDocs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v13.txt")
+        xLogFileUrl = zDocs.appendingPathComponent("bv300_logs_v14.txt")
         xTimeFormatter = DateFormatter()
         xTimeFormatter.dateFormat = "HH:mm:ss.SSS"
         super.init()
@@ -361,25 +331,6 @@ final class BV300VisionController: NSObject, ObservableObject {
         }
     }
 
-    func runHdWifiOcrForSiriIntent() async -> String {
-        if bIsBusy || bWaitingCameraIdle {
-            return "Une analyse est déjà en cours."
-        }
-        if !bIsConnected {
-            startBluetooth()
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            if !bIsConnected {
-                return "Les lunettes ne sont pas connectées."
-            }
-        }
-        return await withCheckedContinuation { zContinuation in
-            xIntentContinuation = zContinuation
-            Task {
-                await fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: false)
-            }
-        }
-    }
-
     private func buildMoYoungPacket(service bService: UInt8, cmd bCmd: UInt8, payload aPayload: [UInt8] = []) -> Data {
         let iLen = UInt16(aPayload.count)
         var aFrame: [UInt8] = [
@@ -405,7 +356,6 @@ final class BV300VisionController: NSObject, ObservableObject {
     private func scheduleCaptureAfterCameraReady() {
         guard bIsConnected, !bIsBusy, !bWaitingCameraIdle, Date() >= dCooldownUntil else { return }
         bWaitingCameraIdle = true
-        dLastHardwarePhotoDate = Date()
         sStatusMessage = "Capture en cours..."
         appendLog("Simple appui bouton droit détecté -> attente fin capteur (08 00)...")
         speakText("Analyse.")
@@ -456,257 +406,6 @@ final class BV300VisionController: NSObject, ObservableObject {
                 self.finishCurrentCycle(with: "Aucune photo reçue des lunettes.")
             }
         }
-    }
-
-    func fetchLatestHdPhotoViaWifi(bSpeakResultDirectly: Bool) async {
-        guard bIsConnected, !bIsBusy else { return }
-        guard let zTargetChar = xPrimaryWriteCharacteristic else {
-            finishCurrentCycle(with: "Lunettes non connectées.")
-            return
-        }
-        bWaitingCameraIdle = false
-        xCameraIdleFallbackTask?.cancel()
-        xProbeTask?.cancel()
-        xTimeoutTask?.cancel()
-        xEoiFallbackTask?.cancel()
-        bIsBusy = true
-        bReceivingBleImage = false
-        bSpeakDirectlyOnFinish = bSpeakResultDirectly
-        sStatusMessage = "Capture HD et activation Wi-Fi..."
-        appendLog("--- DÉMARRAGE MODE OCR HAUTE RÉSOLUTION WI-FI ---")
-        if bSpeakResultDirectly {
-            speakText("Capture haute résolution et activation du Wi-Fi.")
-        }
-        if Date().timeIntervalSince(dLastHardwarePhotoDate) > 15.0 {
-            appendLog("Prise préalable d'une photo HD matérielle...")
-            writeMoYoungPacket(buildMoYoungPacket(service: 0x02, cmd: 0x00, payload: [0x08, 0x00]), to: zTargetChar, label: "HD_SHUTTER")
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
-        }
-        let aWifiTriggerPackets: [(String, Data)] = [
-            ("WIFI_02_04", buildMoYoungPacket(service: 0x02, cmd: 0x04, payload: [0x08, 0x01])),
-            ("WIFI_02_03_F2_1", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x10, 0x01])),
-            ("WIFI_02_03_F2_STR", buildMoYoungPacket(service: 0x02, cmd: 0x03, payload: [0x08, 0x01, 0x12, 0x00])),
-            ("WIFI_01_07", buildMoYoungPacket(service: 0x01, cmd: 0x07, payload: [0x08, 0x01]))
-        ]
-        for zPkt in aWifiTriggerPackets {
-            writeMoYoungPacket(zPkt.1, to: zTargetChar, label: zPkt.0)
-            try? await Task.sleep(nanoseconds: 550_000_000)
-        }
-        await triggerLocalNetworkAuthorizationPrompt()
-        let sInitialGateway = detectWifiGatewayIp() ?? ""
-        appendLog("Passerelle Wi-Fi en0 initiale : \(sInitialGateway.isEmpty ? "aucune" : sInitialGateway)")
-        var sJoinedViaHotspotApi: String? = nil
-        let aCandidateSsids = buildCandidateWifiSsids()
-        if let sPrimarySsid = aCandidateSsids.first {
-            let bJoined = await applyHotspotConfiguration(ssid: sPrimarySsid, passphrase: sDetectedWifiPassword.isEmpty ? "12345678" : sDetectedWifiPassword)
-            if bJoined {
-                sJoinedViaHotspotApi = sPrimarySsid
-                appendLog("Connexion Wi-Fi automatique réussie : \(sPrimarySsid)")
-            }
-        }
-        defer {
-            if let sSsidToRemove = sJoinedViaHotspotApi {
-                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sSsidToRemove)
-                appendLog("Configuration Wi-Fi \(sSsidToRemove) libérée (retour Internet)")
-            }
-        }
-        var zHdJpegData: Data? = nil
-        if sJoinedViaHotspotApi != nil {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            zHdJpegData = await downloadLatestJpegFromGlassesHttp()
-        } else {
-            sStatusMessage = "Connectez l'iPhone au Wi-Fi \(aCandidateSsids.first ?? "BV300") dans Réglages (35 s)..."
-            appendLog("En attente connexion Wi-Fi manuelle ou Raccourci vers \(aCandidateSsids.joined(separator: " / "))...")
-            if bSpeakResultDirectly {
-                speakText("Wi-Fi des lunettes activé. Connectez l'iPhone au réseau \(aCandidateSsids.first ?? "des lunettes") dans Réglages.")
-            }
-            for iTick in 1...18 {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                let sCurrentGateway = detectWifiGatewayIp() ?? ""
-                if !sCurrentGateway.isEmpty && (sCurrentGateway != sInitialGateway || iTick == 1 || iTick % 3 == 0) {
-                    appendLog("Test HTTP sur passerelle en0 : \(sCurrentGateway.isEmpty ? "192.168.43.1" : sCurrentGateway)")
-                    if let zFoundData = await downloadLatestJpegFromGlassesHttp() {
-                        zHdJpegData = zFoundData
-                        break
-                    }
-                }
-            }
-        }
-        guard let zFinalHdJpeg = zHdJpegData else {
-            finishCurrentCycle(with: "Aucune photo haute résolution récupérée via le Wi-Fi des lunettes.")
-            return
-        }
-        if let sSsidToRemove = sJoinedViaHotspotApi {
-            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: sSsidToRemove)
-            sJoinedViaHotspotApi = nil
-            appendLog("Attente bascule vers réseau Internet (4G/Wi-Fi)...")
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-        }
-        if let zImage = UIImage(data: zFinalHdJpeg) {
-            let iW = Int(zImage.size.width * zImage.scale)
-            let iH = Int(zImage.size.height * zImage.scale)
-            sStatusMessage = "Analyse HD \(iW)×\(iH)..."
-            appendLog("Photo HD prête : \(iW)x\(iH) px (\(zFinalHdJpeg.count) octets)")
-            if bSpeakResultDirectly {
-                speakText("Photo haute résolution reçue, lecture du texte en cours.")
-            }
-        }
-        await uploadPhotoAndFinish(zJpegData: zFinalHdJpeg, bIsOcrMode: true)
-    }
-
-    private func triggerLocalNetworkAuthorizationPrompt() async {
-        guard let zProbeUrl = URL(string: "http://192.168.43.1/") else { return }
-        let zConfig = URLSessionConfiguration.ephemeral
-        zConfig.timeoutIntervalForRequest = 1.5
-        zConfig.timeoutIntervalForResource = 1.5
-        let zSession = URLSession(configuration: zConfig)
-        appendLog("Sonde réseau local http://192.168.43.1/ (déclenchement autorisation iOS)...")
-        _ = try? await zSession.data(from: zProbeUrl)
-    }
-
-    private func buildCandidateWifiSsids() -> [String] {
-        var aList: [String] = []
-        if !sDetectedWifiSsid.isEmpty {
-            aList.append(sDetectedWifiSsid)
-        }
-        let sCleanName = sConnectedPeripheralName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !sCleanName.isEmpty && !aList.contains(sCleanName) {
-            aList.append(sCleanName)
-        }
-        for sFallback in ["BV300", "HeyCyan", "Glass_AP", "AI_Glass"] {
-            if !aList.contains(sFallback) {
-                aList.append(sFallback)
-            }
-        }
-        return aList
-    }
-
-    private func applyHotspotConfiguration(ssid sSsid: String, passphrase sPassphrase: String) async -> Bool {
-        let zConfig: NEHotspotConfiguration
-        if sPassphrase.isEmpty {
-            zConfig = NEHotspotConfiguration(ssid: sSsid)
-        } else {
-            zConfig = NEHotspotConfiguration(ssid: sSsid, passphrase: sPassphrase, isWEP: false)
-        }
-        zConfig.joinOnce = true
-        return await withCheckedContinuation { zContinuation in
-            NEHotspotConfigurationManager.shared.apply(zConfig) { zError in
-                if let zErr = zError {
-                    let iCode = (zErr as NSError).code
-                    if iCode == NEHotspotConfigurationError.alreadyAssociated.rawValue {
-                        zContinuation.resume(returning: true)
-                    } else {
-                        self.appendLog("Hotspot \(sSsid) non autorisé (code \(iCode)) : bascule manuelle active")
-                        zContinuation.resume(returning: false)
-                    }
-                } else {
-                    zContinuation.resume(returning: true)
-                }
-            }
-        }
-    }
-
-    private func detectWifiGatewayIp() -> String? {
-        var pIfAddrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&pIfAddrs) == 0, let pFirst = pIfAddrs else { return nil }
-        defer { freeifaddrs(pIfAddrs) }
-        var pCurrent: UnsafeMutablePointer<ifaddrs>? = pFirst
-        while let pAddr = pCurrent {
-            let zInterface = pAddr.pointee
-            if let pSockAddr = zInterface.ifa_addr, pSockAddr.pointee.sa_family == UInt8(AF_INET) {
-                let sIfName = String(cString: zInterface.ifa_name)
-                if sIfName == "en0" {
-                    var aHostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    if getnameinfo(pSockAddr, socklen_t(pSockAddr.pointee.sa_len), &aHostBuffer, socklen_t(aHostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        let sIp = String(cString: aHostBuffer)
-                        let aOctets = sIp.components(separatedBy: ".")
-                        if aOctets.count == 4 {
-                            return "\(aOctets[0]).\(aOctets[1]).\(aOctets[2]).1"
-                        }
-                    }
-                }
-            }
-            pCurrent = zInterface.ifa_next
-        }
-        return nil
-    }
-
-    private func downloadLatestJpegFromGlassesHttp() async -> Data? {
-        var aBaseHosts: [String] = []
-        if let sGateway = detectWifiGatewayIp() {
-            appendLog("Passerelle Wi-Fi en0 active : http://\(sGateway)")
-            aBaseHosts.append("http://\(sGateway)")
-        }
-        for sDefaultHost in ["http://192.168.43.1", "http://192.168.42.1", "http://192.168.1.1", "http://192.168.0.1"] {
-            if !aBaseHosts.contains(sDefaultHost) {
-                aBaseHosts.append(sDefaultHost)
-            }
-        }
-        let aPaths = ["/", "/files/", "/DCIM/", "/DCIM/100MEDIA/", "/DCIM/PHOTO/", "/photo/", "/media/", "/api/files"]
-        let zConfig = URLSessionConfiguration.ephemeral
-        zConfig.timeoutIntervalForRequest = 3.0
-        zConfig.timeoutIntervalForResource = 10.0
-        let zSession = URLSession(configuration: zConfig)
-        for sHost in aBaseHosts {
-            for sPath in aPaths {
-                guard let zDirUrl = URL(string: sHost + sPath) else { continue }
-                guard let (zData, zResp) = try? await zSession.data(from: zDirUrl),
-                      let zHttp = zResp as? HTTPURLResponse,
-                      zHttp.statusCode == 200 else { continue }
-                let sBody = String(data: zData, encoding: .utf8) ?? ""
-                let sPreview = sBody.replacingOccurrences(of: "\n", with: " ").prefix(160)
-                appendLog("Serveur HTTP trouvé : \(zDirUrl.absoluteString) (\(zData.count) o) -> \(sPreview)")
-                let aJpgLinks = extractJpgUrls(from: sBody, baseUrl: zDirUrl)
-                if let zLatestUrl = aJpgLinks.last {
-                    appendLog("Téléchargement JPEG HD : \(zLatestUrl.absoluteString)")
-                    if let (zImgData, zImgResp) = try? await zSession.data(from: zLatestUrl),
-                       let zImgHttp = zImgResp as? HTTPURLResponse,
-                       zImgHttp.statusCode == 200,
-                       zImgData.count > 10_000 {
-                        return zImgData
-                    }
-                }
-            }
-        }
-        return nil
-    }
-
-    private func extractJpgUrls(from sContent: String, baseUrl zBaseUrl: URL) -> [URL] {
-        var aFound: [URL] = []
-        let sPattern = #"([A-Za-z0-9_./-]+\.(?:jpg|jpeg|JPG|JPEG))"#
-        guard let zRegex = try? NSRegularExpression(pattern: sPattern) else { return [] }
-        let zRange = NSRange(sContent.startIndex..<sContent.endIndex, in: sContent)
-        let aMatches = zRegex.matches(in: sContent, range: zRange)
-        for zMatch in aMatches {
-            if let rGroup = Range(zMatch.range(at: 1), in: sContent) {
-                let sRel = String(sContent[rGroup])
-                if let zResolved = URL(string: sRel, relativeTo: zBaseUrl)?.absoluteURL {
-                    if !aFound.contains(zResolved) {
-                        aFound.append(zResolved)
-                    }
-                }
-            }
-        }
-        return aFound.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
-    private func extractAsciiTokens(from zData: Data) -> [String] {
-        var aTokens: [String] = []
-        var aCurrent: [UInt8] = []
-        for bByte in zData {
-            if bByte >= 33 && bByte <= 126 {
-                aCurrent.append(bByte)
-            } else {
-                if aCurrent.count >= 4, let sStr = String(bytes: aCurrent, encoding: .ascii) {
-                    aTokens.append(sStr)
-                }
-                aCurrent.removeAll()
-            }
-        }
-        if aCurrent.count >= 4, let sStr = String(bytes: aCurrent, encoding: .ascii) {
-            aTokens.append(sStr)
-        }
-        return aTokens
     }
 
     private func readProtobufVarint(from zData: Data, at iOffset: inout Int) -> UInt64? {
@@ -843,18 +542,6 @@ final class BV300VisionController: NSObject, ObservableObject {
             appendLog("Fin flux JPEG confirmée [03 03] : \(iReceivedImageChunks) paquets (\(xBleImageBuffer.count) octets)")
             finalizeReceivedBleJpeg()
             return
-        }
-        if bService != 0xFF && !zPayload.isEmpty {
-            let aTokens = extractAsciiTokens(from: zPayload)
-            if !aTokens.isEmpty {
-                appendLog("Chaînes détectées [\(String(format: "%02X:%02X", bService, bCmd))] : \(aTokens.joined(separator: " | "))")
-                if let sFirst = aTokens.first {
-                    sDetectedWifiSsid = sFirst
-                }
-                if aTokens.count >= 2 {
-                    sDetectedWifiPassword = aTokens[1]
-                }
-            }
         }
         if bService == 0xFF && bCmd == 0x00 && zPayload.count > 4 {
             let zMsgData = zPayload.subdata(in: (zPayload.startIndex + 4)..<zPayload.endIndex)
@@ -1048,7 +735,6 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
               let zRestored = aPeripherals.first else { return }
         Task { @MainActor in
             xPeripheral = zRestored
-            sConnectedPeripheralName = zRestored.name ?? ""
             zRestored.delegate = self
             if zRestored.state == .connected {
                 zRestored.discoverServices(nil)
@@ -1075,7 +761,6 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             }
             guard bMatches else { return }
             appendLog("Lunettes trouvées : \(sName)")
-            sConnectedPeripheralName = sName
             xCentralManager.stopScan()
             xPeripheral = peripheral
             peripheral.delegate = self
@@ -1142,7 +827,7 @@ extension BV300VisionController: CBCentralManagerDelegate, CBPeripheralDelegate 
             sGattSummary = "Actif: \(sActiveWrite) | Écr: \(sAllWrites) | Écoute: \(sAllNotifies)"
             if xPrimaryWriteCharacteristic != nil && !aNotifyCharacteristics.isEmpty && !bIsConnected {
                 bIsConnected = true
-                sStatusMessage = "Lunettes connectées. Appuyez une fois sur le bouton droit."
+                sStatusMessage = "Lunettes connectées. Utilisez Siri ou le bouton Observer."
                 appendLog("Prêt -> \(sGattSummary)")
             }
         }
