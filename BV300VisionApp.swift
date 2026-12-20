@@ -379,10 +379,10 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         wifiPayload.append(contentsOf: passBytes)
         wifiPayload.append(contentsOf: [0x20, 0x09])
         let packet = buildMoYoungPacket(model: 4, feature: 1, payload: wifiPayload)
-        appendLog("Wi-Fi demandé (idle, timeout 30s) SSID=\(CecitelConfig.glassesWifiSSID)")
+        appendLog("Wi-Fi demandé (idle, timeout 60s) SSID=\(CecitelConfig.glassesWifiSSID)")
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
 
-        wifiDeadline = Date().addingTimeInterval(30)
+        wifiDeadline = Date().addingTimeInterval(60)
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = Task {
             while !Task.isCancelled {
@@ -399,7 +399,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
               wifiTransferRequested,
               !isProcessing else { return }
         if Date() >= deadline {
-            let elapsed = Int(Date().timeIntervalSince(deadline) + 30)
+            let elapsed = Int(Date().timeIntervalSince(deadline) + 60)
             appendLog("TIMEOUT Wi-Fi (\(elapsed)s écoulées) sans FileUrlBase (4,4)")
             disableGlassesWifi()
             let msg = "Délai dépassé pour la connexion Wi-Fi aux lunettes."
