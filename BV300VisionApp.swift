@@ -47,6 +47,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     @Published var photosHDCount: Int = 0
     @Published var connectionStatus: String = "Recherche des lunettes BV300..."
     @Published var lastDescription: String = "Prêt. Dites : Dis Siri, observer avec Cécitel Vision."
+    @Published var bleLog: String = ""
     @Published var isProcessing: Bool = false
 
     private var centralManager: CBCentralManager!
@@ -58,9 +59,22 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var wifiTransferRequested: Bool = false
     private var wifiTimeoutTask: Task<Void, Never>?
 
+    private var txQueue: [(data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic)] = []
+    private var currentTxChunks: [Data] = []
+    private var currentTxPeripheral: CBPeripheral?
+    private var currentTxCharacteristic: CBCharacteristic?
+    private var currentTxWriteType: CBCharacteristicWriteType = .withoutResponse
+    private var isTxInFlight: Bool = false
+    private var txResumeTask: Task<Void, Never>?
+
     override init() {
         super.init()
         centralManager = CBCentralManager(delegate: self, queue: nil)
+    }
+
+    private func appendLog(_ line: String) {
+        let existing = bleLog.isEmpty ? [] : bleLog.components(separatedBy: "\n")
+        bleLog = (existing + [line]).suffix(8).joined(separator: "\n")
     }
 
     func triggerAutomaticObservation() {
@@ -110,7 +124,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled else { return }
             if self.wifiTransferRequested && !self.isProcessing {
                 self.disableGlassesWifi()
@@ -146,8 +160,94 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func writeToGlasses(_ data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
+        let model = data.count > 4 ? data[4] : 0
+        let feature = data.count > 5 ? data[5] : 0
         let writeType: CBCharacteristicWriteType = characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        peripheral.writeValue(data, for: characteristic, type: writeType)
+        let rawMax = peripheral.maximumWriteValueLength(for: writeType)
+        let chunkSize = rawMax > 0 ? rawMax : 20
+        appendLog("TX m=\(model) f=\(feature) len=\(data.count) chunk=\(chunkSize) \(writeType == .withResponse ? "WR" : "NR")")
+        txQueue.append((data: data, peripheral: peripheral, characteristic: characteristic))
+        if !isTxInFlight {
+            pumpNextTxMessage()
+        }
+    }
+
+    private func pumpNextTxMessage() {
+        guard !isTxInFlight, !txQueue.isEmpty else { return }
+        let item = txQueue.removeFirst()
+        guard item.peripheral.state == .connected else {
+            appendLog("TX annulé : déconnecté")
+            pumpNextTxMessage()
+            return
+        }
+        let writeType: CBCharacteristicWriteType = item.characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        let rawMax = item.peripheral.maximumWriteValueLength(for: writeType)
+        let chunkSize = rawMax > 0 ? rawMax : 20
+        let bytes = [UInt8](item.data)
+        var chunks: [Data] = []
+        var offset = 0
+        while offset < bytes.count {
+            let end = min(offset + chunkSize, bytes.count)
+            chunks.append(Data(bytes[offset..<end]))
+            offset = end
+        }
+        currentTxChunks = chunks
+        currentTxPeripheral = item.peripheral
+        currentTxCharacteristic = item.characteristic
+        currentTxWriteType = writeType
+        isTxInFlight = true
+        sendNextTxChunk()
+    }
+
+    private func sendNextTxChunk() {
+        guard isTxInFlight,
+              let peripheral = currentTxPeripheral,
+              let characteristic = currentTxCharacteristic,
+              peripheral.state == .connected else {
+            resetTxState()
+            return
+        }
+        guard !currentTxChunks.isEmpty else {
+            isTxInFlight = false
+            currentTxPeripheral = nil
+            currentTxCharacteristic = nil
+            pumpNextTxMessage()
+            return
+        }
+        if currentTxWriteType == .withoutResponse {
+            guard peripheral.canSendWriteWithoutResponse else {
+                appendLog("TX attente buffer BLE...")
+                return
+            }
+            let chunk = currentTxChunks.removeFirst()
+            peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
+            if !currentTxChunks.isEmpty {
+                txResumeTask?.cancel()
+                txResumeTask = Task {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    guard !Task.isCancelled else { return }
+                    self.sendNextTxChunk()
+                }
+            } else {
+                isTxInFlight = false
+                currentTxPeripheral = nil
+                currentTxCharacteristic = nil
+                pumpNextTxMessage()
+            }
+        } else {
+            let chunk = currentTxChunks.removeFirst()
+            peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+        }
+    }
+
+    private func resetTxState() {
+        txResumeTask?.cancel()
+        txResumeTask = nil
+        txQueue.removeAll()
+        currentTxChunks.removeAll()
+        currentTxPeripheral = nil
+        currentTxCharacteristic = nil
+        isTxInFlight = false
     }
 
     private func buildMoYoungPacket(model: UInt8, feature: UInt8, payload: [UInt8]) -> Data {
@@ -206,6 +306,9 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let model = packet[4]
         let feature = packet[5]
         let payload = Array(packet.dropFirst(6))
+        let hexPreview = payload.prefix(12).map { String(format: "%02X", $0) }.joined(separator: " ")
+        appendLog("RX m=\(model) f=\(feature) len=\(payload.count) [\(hexPreview)]")
+
         if model == 1 && feature == 4 {
             let fields = parseProtobufVarints(payload)
             let previousCount = self.photosHDCount
@@ -222,12 +325,19 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 pendingWifiTransfer = true
                 requestGlassesWifiTransfer()
             }
+        } else if model == 4 && feature == 6 {
+            let msg = "Wi-Fi des lunettes activé, attente de l'adresse..."
+            self.lastDescription = msg
+            SpeechManager.shared.speak("Wi-Fi des lunettes activé.")
         } else if model == 4 && feature == 4 {
-            if let baseUrl = parseFirstProtobufString(payload) {
+            if let baseUrl = parseProtobufString(payload, fieldNumber: 1) {
                 let normalizedBase = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
+                appendLog("URL: \(normalizedBase)")
                 Task {
                     await self.downloadLatestPhotoFromGlasses(baseUrl: normalizedBase)
                 }
+            } else {
+                appendLog("URL Base illisible (4,4)")
             }
         }
     }
@@ -247,7 +357,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             let configStatus = (configResponse as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(configStatus) else {
                 disableGlassesWifi()
-                let errMsg = "Liste des médias inaccessible sur les lunettes."
+                let errMsg = "Liste des médias inaccessible sur les lunettes (HTTP \(configStatus))."
                 self.lastDescription = errMsg
                 SpeechManager.shared.speak(errMsg)
                 return
@@ -276,69 +386,80 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
         } catch {
             disableGlassesWifi()
-            let errMsg = "Échec du transfert Wi-Fi depuis les lunettes."
+            let errMsg = "Échec du transfert Wi-Fi depuis les lunettes : \(error.localizedDescription)"
             self.lastDescription = errMsg
-            SpeechManager.shared.speak(errMsg)
+            SpeechManager.shared.speak("Échec du transfert Wi-Fi depuis les lunettes.")
         }
+    }
+
+    private func readVarint(_ data: [UInt8], index: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while index < data.count && shift < 64 {
+            let b = data[index]
+            index += 1
+            result |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 {
+                return result
+            }
+            shift += 7
+        }
+        return nil
     }
 
     private func parseProtobufVarints(_ data: [UInt8]) -> [Int: Int] {
         var result: [Int: Int] = [:]
         var index = 0
         while index < data.count {
-            let tag = data[index]
-            index += 1
+            guard let tag = readVarint(data, index: &index) else { break }
             let fieldNumber = Int(tag >> 3)
-            let wireType = tag & 0x07
-            if wireType == 0 {
-                var value = 0
-                var shift = 0
-                while index < data.count {
-                    let b = data[index]
-                    index += 1
-                    value |= Int(b & 0x7F) << shift
-                    if (b & 0x80) == 0 { break }
-                    shift += 7
-                }
-                result[fieldNumber] = value
-            } else if wireType == 2 {
-                var length = 0
-                var shift = 0
-                while index < data.count {
-                    let b = data[index]
-                    index += 1
-                    length |= Int(b & 0x7F) << shift
-                    if (b & 0x80) == 0 { break }
-                    shift += 7
-                }
-                index += length
-            } else {
-                break
+            let wireType = Int(tag & 0x07)
+            switch wireType {
+            case 0:
+                guard let val = readVarint(data, index: &index) else { return result }
+                result[fieldNumber] = Int(truncatingIfNeeded: val)
+            case 1:
+                guard index + 8 <= data.count else { return result }
+                index += 8
+            case 2:
+                guard let len64 = readVarint(data, index: &index),
+                      len64 <= UInt64(data.count - index) else { return result }
+                index += Int(len64)
+            case 5:
+                guard index + 4 <= data.count else { return result }
+                index += 4
+            default:
+                return result
             }
         }
         return result
     }
 
-    private func parseFirstProtobufString(_ data: [UInt8]) -> String? {
+    private func parseProtobufString(_ data: [UInt8], fieldNumber targetField: Int) -> String? {
         var index = 0
         while index < data.count {
-            let tag = data[index]
-            index += 1
-            let wireType = tag & 0x07
-            if wireType == 2 {
-                var length = 0
-                var shift = 0
-                while index < data.count {
-                    let b = data[index]
-                    index += 1
-                    length |= Int(b & 0x7F) << shift
-                    if (b & 0x80) == 0 { break }
-                    shift += 7
+            guard let tag = readVarint(data, index: &index) else { return nil }
+            let fieldNumber = Int(tag >> 3)
+            let wireType = Int(tag & 0x07)
+            switch wireType {
+            case 0:
+                guard readVarint(data, index: &index) != nil else { return nil }
+            case 1:
+                guard index + 8 <= data.count else { return nil }
+                index += 8
+            case 2:
+                guard let len64 = readVarint(data, index: &index),
+                      len64 <= UInt64(data.count - index) else { return nil }
+                let length = Int(len64)
+                if fieldNumber == targetField {
+                    return String(bytes: data[index..<(index + length)], encoding: .utf8)
                 }
-                guard index + length <= data.count else { return nil }
-                return String(bytes: data[index..<(index + length)], encoding: .utf8)
-            } else {
-                break
+                index += length
+            case 5:
+                guard index + 4 <= data.count else { return nil }
+                index += 4
+            default:
+                return nil
             }
         }
         return nil
@@ -445,6 +566,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.hasInitialCount = false
             self.wifiTransferRequested = false
             self.pendingWifiTransfer = false
+            self.resetTxState()
             SpeechManager.shared.speak("Lunettes connectées.")
             peripheral.discoverServices([CecitelConfig.serviceFEA8])
         }
@@ -454,6 +576,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         Task { @MainActor in
             self.wifiTimeoutTask?.cancel()
             self.wifiTimeoutTask = nil
+            self.resetTxState()
             self.connectionStatus = "Lunettes déconnectées. Reconnexion..."
             self.writeCharacteristic = nil
             self.rxBuffer.removeAll()
@@ -481,6 +604,9 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     peripheral.setNotifyValue(true, for: char)
                 } else if char.uuid == CecitelConfig.writeCharFE11 {
                     self.writeCharacteristic = char
+                    let nrMax = peripheral.maximumWriteValueLength(for: .withoutResponse)
+                    let wrMax = peripheral.maximumWriteValueLength(for: .withResponse)
+                    self.appendLog("FE11 props=\(char.properties.rawValue) NR=\(nrMax) WR=\(wrMax)")
                     let queryPacket = self.buildMoYoungPacket(model: 1, feature: 4, payload: [])
                     self.writeToGlasses(queryPacket, peripheral: peripheral, characteristic: char)
                 }
@@ -494,6 +620,30 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let bytes = [UInt8](data)
         Task { @MainActor in
             self.handleIncomingBytes(bytes)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            guard self.isTxInFlight,
+                  self.currentTxWriteType == .withResponse,
+                  characteristic.uuid == self.currentTxCharacteristic?.uuid else { return }
+            if let error = error {
+                self.appendLog("TX ERR: \(error.localizedDescription)")
+                self.currentTxChunks.removeAll()
+            }
+            self.sendNextTxChunk()
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        Task { @MainActor in
+            guard self.isTxInFlight,
+                  self.currentTxWriteType == .withoutResponse,
+                  self.currentTxPeripheral?.identifier == peripheral.identifier else { return }
+            self.txResumeTask?.cancel()
+            self.txResumeTask = nil
+            self.sendNextTxChunk()
         }
     }
 }
@@ -529,18 +679,18 @@ struct ContentView: View {
     @StateObject private var coordinator = CecitelCoordinator.shared
 
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 16) {
             Text("Cécitel")
                 .font(.largeTitle.bold())
                 .accessibilityAddTraits(.isHeader)
             Text(coordinator.connectionStatus)
                 .font(.headline)
                 .multilineTextAlignment(.center)
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Text("Photos HD")
                     .font(.title2)
                 Text("\(coordinator.photosHDCount)")
-                    .font(.system(size: 72, weight: .heavy, design: .rounded))
+                    .font(.system(size: 64, weight: .heavy, design: .rounded))
             }
             .padding()
             .frame(maxWidth: .infinity)
@@ -562,8 +712,17 @@ struct ContentView: View {
             .accessibilityHint("Active le comportement automatique unique de capture et description vocale.")
             Text(coordinator.lastDescription)
                 .font(.body)
-                .lineLimit(5)
+                .lineLimit(4)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if !coordinator.bleLog.isEmpty {
+                Text(coordinator.bleLog)
+                    .font(.caption2.monospaced())
+                    .lineLimit(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color(.tertiarySystemBackground))
+                    .cornerRadius(8)
+            }
         }
         .padding()
     }
