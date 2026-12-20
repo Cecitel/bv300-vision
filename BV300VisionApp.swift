@@ -5,7 +5,7 @@ import AppIntents
 import UIKit
 
 enum CecitelConfig {
-    static let apiURL = URL(string: "https://www.cecitel.fr/api-cecitel.php")!
+    static let apiURL = URL(string: "https://www.cecitel.fr/BV300Vision.php")!
     static let apiToken = "jTghS4mtC7zVQi925d8fvP3WLIZRnpAw"
     static let glassesWifiSSID = "Cecitel-BV300"
     static let glassesWifiPassword = "12345678"
@@ -30,7 +30,7 @@ final class SpeechManager: NSObject, ObservableObject {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers, .allowBluetoothA2DP])
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
         } catch {}
         let utterance = AVSpeechUtterance(string: trimmed)
@@ -46,18 +46,17 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     @Published var photosHDCount: Int = 0
     @Published var connectionStatus: String = "Recherche des lunettes BV300..."
-    @Published var lastDescription: String = "Prêt. Dites : Dis Siri, observer avec Cécitel."
+    @Published var lastDescription: String = "Prêt. Dites : Dis Siri, observer avec Cécitel Vision."
     @Published var isProcessing: Bool = false
-    @Published var showCameraCapture: Bool = false
 
     private var centralManager: CBCentralManager!
     private var glassesPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var rxBuffer: [UInt8] = []
-    private var expectedPacketLength: Int = 0
     private var hasInitialCount: Bool = false
     private var pendingWifiTransfer: Bool = false
     private var wifiTransferRequested: Bool = false
+    private var wifiTimeoutTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -66,21 +65,28 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     func triggerAutomaticObservation() {
         guard !isProcessing else { return }
-        if let peripheral = glassesPeripheral, peripheral.state == .connected, let writeChar = writeCharacteristic {
-            pendingWifiTransfer = true
-            wifiTransferRequested = false
-            SpeechManager.shared.speak("Prise de photo avec les lunettes.")
-            let photoPacket = buildMoYoungPacket(model: CecitelConfig.takePhotoModel, feature: CecitelConfig.takePhotoFeature, payload: [0x08, 0x00])
-            writeToGlasses(photoPacket, peripheral: peripheral, characteristic: writeChar)
-            Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if self.pendingWifiTransfer && !self.wifiTransferRequested {
-                    self.requestGlassesWifiTransfer()
-                }
+        guard let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else {
+            let msg = "Les lunettes BV300 ne sont pas connectées."
+            lastDescription = msg
+            SpeechManager.shared.speak(msg)
+            return
+        }
+        pendingWifiTransfer = true
+        wifiTransferRequested = false
+        SpeechManager.shared.speak("Prise de photo avec les lunettes.")
+        let photoPacket = buildMoYoungPacket(
+            model: CecitelConfig.takePhotoModel,
+            feature: CecitelConfig.takePhotoFeature,
+            payload: [0x08, 0x00]
+        )
+        writeToGlasses(photoPacket, peripheral: peripheral, characteristic: writeChar)
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if self.pendingWifiTransfer && !self.wifiTransferRequested && !self.isProcessing {
+                self.requestGlassesWifiTransfer()
             }
-        } else {
-            SpeechManager.shared.speak("Ouverture de l'appareil photo.")
-            showCameraCapture = true
         }
     }
 
@@ -101,18 +107,36 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         wifiPayload.append(contentsOf: [0x20, 0x09])
         let packet = buildMoYoungPacket(model: 4, feature: 1, payload: wifiPayload)
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
+
+        wifiTimeoutTask?.cancel()
+        wifiTimeoutTask = Task {
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled else { return }
+            if self.wifiTransferRequested && !self.isProcessing {
+                self.disableGlassesWifi()
+                let msg = "Délai dépassé pour la connexion Wi-Fi aux lunettes."
+                self.lastDescription = msg
+                SpeechManager.shared.speak(msg)
+            }
+        }
     }
 
     private func disableGlassesWifi() {
+        wifiTimeoutTask?.cancel()
+        wifiTimeoutTask = nil
         wifiTransferRequested = false
         pendingWifiTransfer = false
-        guard let peripheral = glassesPeripheral, peripheral.state == .connected, let writeChar = writeCharacteristic else { return }
+        guard let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else { return }
         let packet = buildMoYoungPacket(model: 4, feature: 2, payload: [])
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
     }
 
     private func deleteRemoteMediaFile(_ fileName: String) {
-        guard let peripheral = glassesPeripheral, peripheral.state == .connected, let writeChar = writeCharacteristic else { return }
+        guard let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else { return }
         let nameBytes = Array(fileName.utf8)
         var payload: [UInt8] = [0x08, 0x01, 0x12]
         payload.append(contentsOf: encodeVarint(UInt64(nameBytes.count)))
@@ -147,17 +171,32 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func handleIncomingBytes(_ bytes: [UInt8]) {
-        if expectedPacketLength == 0 && bytes.count >= 6 && bytes[0] == 0x4D && bytes[1] == 0x59 {
-            let payloadLen = (Int(bytes[3]) << 8) | Int(bytes[2])
-            expectedPacketLength = payloadLen + 6
-            rxBuffer = []
-        }
-        guard expectedPacketLength > 0 else { return }
         rxBuffer.append(contentsOf: bytes)
-        if rxBuffer.count >= expectedPacketLength {
-            let completePacket = Array(rxBuffer.prefix(expectedPacketLength))
-            rxBuffer.removeAll()
-            expectedPacketLength = 0
+        while rxBuffer.count >= 2 {
+            var magicIndex: Int?
+            for i in 0..<(rxBuffer.count - 1) {
+                if rxBuffer[i] == CecitelConfig.moYoungMagic[0] && rxBuffer[i + 1] == CecitelConfig.moYoungMagic[1] {
+                    magicIndex = i
+                    break
+                }
+            }
+            guard let start = magicIndex else {
+                if rxBuffer.last == CecitelConfig.moYoungMagic[0] {
+                    rxBuffer = [CecitelConfig.moYoungMagic[0]]
+                } else {
+                    rxBuffer.removeAll()
+                }
+                return
+            }
+            if start > 0 {
+                rxBuffer.removeFirst(start)
+            }
+            guard rxBuffer.count >= 6 else { return }
+            let payloadLen = (Int(rxBuffer[3]) << 8) | Int(rxBuffer[2])
+            let totalLen = payloadLen + 6
+            guard rxBuffer.count >= totalLen else { return }
+            let completePacket = Array(rxBuffer.prefix(totalLen))
+            rxBuffer.removeFirst(totalLen)
             decodeMoYoungPacket(completePacket)
         }
     }
@@ -195,6 +234,8 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     private func downloadLatestPhotoFromGlasses(baseUrl: String) async {
         guard !isProcessing else { return }
+        wifiTimeoutTask?.cancel()
+        wifiTimeoutTask = nil
         isProcessing = true
         defer { self.isProcessing = false }
         guard let configURL = URL(string: baseUrl + "media.config") else {
@@ -202,24 +243,37 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             return
         }
         do {
-            let (configData, _) = try await URLSession.shared.data(from: configURL)
+            let (configData, configResponse) = try await URLSession.shared.data(from: configURL)
+            let configStatus = (configResponse as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(configStatus) else {
+                disableGlassesWifi()
+                let errMsg = "Liste des médias inaccessible sur les lunettes."
+                self.lastDescription = errMsg
+                SpeechManager.shared.speak(errMsg)
+                return
+            }
             let configText = String(data: configData, encoding: .utf8) ?? ""
-            let files = configText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let files = configText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             let jpgFiles = files.filter { $0.lowercased().hasSuffix(".jpg") || $0.lowercased().hasSuffix(".jpeg") }
-            guard let targetFile = jpgFiles.last ?? files.last, let fileURL = URL(string: baseUrl + targetFile) else {
+            guard let targetFile = jpgFiles.last ?? files.last,
+                  let fileURL = URL(string: baseUrl + targetFile) else {
                 disableGlassesWifi()
                 SpeechManager.shared.speak("Aucune photo trouvée sur les lunettes.")
                 return
             }
-            let (imageData, _) = try await URLSession.shared.data(from: fileURL)
-            deleteRemoteMediaFile(targetFile)
-            disableGlassesWifi()
-            guard let image = UIImage(data: imageData) else {
+            let (imageData, fileResponse) = try await URLSession.shared.data(from: fileURL)
+            let fileStatus = (fileResponse as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(fileStatus), let image = UIImage(data: imageData) else {
+                disableGlassesWifi()
                 SpeechManager.shared.speak("Fichier image illisible.")
                 return
             }
+            disableGlassesWifi()
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            await analyzeImageWithCecitelAPI(image)
+            let success = await analyzeImageWithBV300API(image)
+            if success {
+                deleteRemoteMediaFile(targetFile)
+            }
         } catch {
             disableGlassesWifi()
             let errMsg = "Échec du transfert Wi-Fi depuis les lunettes."
@@ -290,55 +344,58 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         return nil
     }
 
-    func processCapturedImage(_ image: UIImage) {
-        guard !isProcessing else { return }
-        isProcessing = true
-        photosHDCount += 1
-        Task {
-            defer { self.isProcessing = false }
-            await analyzeImageWithCecitelAPI(image)
-        }
-    }
-
-    private func analyzeImageWithCecitelAPI(_ image: UIImage) async {
+    private func analyzeImageWithBV300API(_ image: UIImage) async -> Bool {
         let countMessage = "Analyse de la photo HD numéro \(photosHDCount) en cours."
         lastDescription = countMessage
         SpeechManager.shared.speak(countMessage)
         guard let jpegData = resizeAndCompress(image: image, maxDimension: 1280, quality: 0.78) else {
             SpeechManager.shared.speak("Erreur de préparation de l'image.")
-            return
+            return false
         }
-        let base64Image = jpegData.base64EncodedString()
-        let payload: [String: Any] = [
-            "action": "observer_init",
-            "image": base64Image,
-            "question": "Décris précisément ce qui se trouve devant moi pour une personne aveugle, en français, de manière claire et directe."
-        ]
         do {
-            let responseText = try await sendToCecitelAPI(payload: payload)
-            self.lastDescription = responseText
-            SpeechManager.shared.speak(responseText)
+            let result = try await sendToBV300API(jpegData: jpegData, mode: "standard")
+            self.lastDescription = result.text
+            SpeechManager.shared.speak(result.text)
+            return result.success
         } catch {
             let errMsg = "Erreur de connexion au serveur Cécitel."
             self.lastDescription = errMsg
             SpeechManager.shared.speak(errMsg)
+            return false
         }
     }
 
-    private func sendToCecitelAPI(payload: [String: Any]) async throws -> String {
+    private func sendToBV300API(jpegData: Data, mode: String) async throws -> (text: String, success: Bool) {
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"mode\"\r\n\r\n".data(using: .utf8)!)
+        body.append("\(mode)\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+        body.append(jpegData)
+        body.append("\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+
         var request = URLRequest(url: CecitelConfig.apiURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(CecitelConfig.apiToken, forHTTPHeaderField: "X-Cecitel-Token")
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await URLSession.shared.data(for: request)
+        request.timeoutInterval = 35
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(CecitelConfig.apiToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = body
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let reponse = json["reponse"] as? String { return reponse }
-            if let texte = json["texte"] as? String { return texte }
-            if let erreur = json["erreur"] as? String { return erreur }
+            if let description = json["description"] as? String {
+                return (description, httpCode == 200)
+            }
+            if let errorMsg = json["error"] as? String {
+                return (errorMsg, false)
+            }
         }
-        return String(data: data, encoding: .utf8) ?? "Réponse vide."
+        return ("Réponse invalide du serveur (HTTP \(httpCode)).", false)
     }
 
     private func resizeAndCompress(image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
@@ -387,6 +444,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.connectionStatus = "Lunettes connectées : \(peripheral.name ?? "BV300")"
             self.hasInitialCount = false
             self.wifiTransferRequested = false
+            self.pendingWifiTransfer = false
             SpeechManager.shared.speak("Lunettes connectées.")
             peripheral.discoverServices([CecitelConfig.serviceFEA8])
         }
@@ -394,13 +452,17 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
+            self.wifiTimeoutTask?.cancel()
+            self.wifiTimeoutTask = nil
             self.connectionStatus = "Lunettes déconnectées. Reconnexion..."
             self.writeCharacteristic = nil
             self.rxBuffer.removeAll()
-            self.expectedPacketLength = 0
             self.hasInitialCount = false
             self.wifiTransferRequested = false
-            central.scanForPeripherals(withServices: nil, options: nil)
+            self.pendingWifiTransfer = false
+            if central.state == .poweredOn {
+                central.scanForPeripherals(withServices: nil, options: nil)
+            }
         }
     }
 
@@ -463,40 +525,6 @@ struct CecitelShortcuts: AppShortcutsProvider {
     }
 }
 
-struct AutoCameraView: UIViewControllerRepresentable {
-    @Environment(\.dismiss) private var dismiss
-    let onImageCaptured: (UIImage) -> Void
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let picker = UIImagePickerController()
-        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let parent: AutoCameraView
-        init(_ parent: AutoCameraView) { self.parent = parent }
-
-        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            if let image = info[.originalImage] as? UIImage {
-                parent.onImageCaptured(image)
-            }
-            parent.dismiss()
-        }
-
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            parent.dismiss()
-        }
-    }
-}
-
 struct ContentView: View {
     @StateObject private var coordinator = CecitelCoordinator.shared
 
@@ -538,11 +566,6 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding()
-        .sheet(isPresented: $coordinator.showCameraCapture) {
-            AutoCameraView { image in
-                coordinator.processCapturedImage(image)
-            }
-        }
     }
 }
 
