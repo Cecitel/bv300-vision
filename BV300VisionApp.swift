@@ -44,17 +44,26 @@ final class SpeechManager: NSObject, ObservableObject {
 final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     static let shared = CecitelCoordinator()
 
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
     @Published var photosHDCount: Int = 0
     @Published var connectionStatus: String = "Recherche des lunettes BV300..."
     @Published var lastDescription: String = "Prêt. Dites : Dis Siri, observer avec Cécitel Vision."
-    @Published var bleLog: String = ""
+    @Published var fullLogText: String = ""
     @Published var isProcessing: Bool = false
 
     private var centralManager: CBCentralManager!
     private var glassesPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var rxBuffer: [UInt8] = []
+    private var logEntries: [String] = []
     private var hasInitialCount: Bool = false
+    private var fe10IsNotifying: Bool = false
+    private var initialQuerySent: Bool = false
     private var pendingWifiTransfer: Bool = false
     private var wifiTransferRequested: Bool = false
     private var wifiTimeoutTask: Task<Void, Never>?
@@ -63,7 +72,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var currentTxChunks: [Data] = []
     private var currentTxPeripheral: CBPeripheral?
     private var currentTxCharacteristic: CBCharacteristic?
-    private var currentTxWriteType: CBCharacteristicWriteType = .withoutResponse
+    private var currentTxWriteType: CBCharacteristicWriteType = .withResponse
     private var isTxInFlight: Bool = false
     private var txResumeTask: Task<Void, Never>?
 
@@ -73,8 +82,60 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func appendLog(_ line: String) {
-        let existing = bleLog.isEmpty ? [] : bleLog.components(separatedBy: "\n")
-        bleLog = (existing + [line]).suffix(8).joined(separator: "\n")
+        let ts = Self.logTimeFormatter.string(from: Date())
+        logEntries.append("[\(ts)] \(line)")
+        if logEntries.count > 200 {
+            logEntries.removeFirst(logEntries.count - 200)
+        }
+        fullLogText = logEntries.joined(separator: "\n")
+    }
+
+    func copyLog() {
+        guard !fullLogText.isEmpty else { return }
+        UIPasteboard.general.string = fullLogText
+        SpeechManager.shared.speak("Journal copié.")
+    }
+
+    private func hexString(_ bytes: [UInt8], limit: Int = 64) -> String {
+        bytes.prefix(limit).map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    private func describeProperties(_ props: CBCharacteristicProperties) -> String {
+        var names: [String] = []
+        if props.contains(.read) { names.append("R") }
+        if props.contains(.write) { names.append("W") }
+        if props.contains(.writeWithoutResponse) { names.append("NR") }
+        if props.contains(.notify) { names.append("N") }
+        if props.contains(.indicate) { names.append("I") }
+        if props.contains(.authenticatedSignedWrites) { names.append("SW") }
+        if props.contains(.extendedProperties) { names.append("EP") }
+        return names.isEmpty ? "NONE" : names.joined(separator: ",")
+    }
+
+    private func preferredWriteType(for characteristic: CBCharacteristic) -> CBCharacteristicWriteType {
+        if characteristic.properties.contains(.write) {
+            return .withResponse
+        }
+        return .withoutResponse
+    }
+
+    private func alignedChunkSize(for peripheral: CBPeripheral, writeType: CBCharacteristicWriteType) -> Int {
+        let rawMax = peripheral.maximumWriteValueLength(for: writeType)
+        guard rawMax > 0 else { return 20 }
+        let clamped = min(rawMax, 240)
+        let aligned = clamped - (clamped % 4)
+        return aligned >= 20 ? aligned : clamped
+    }
+
+    private func sendInitialFileCountIfReady() {
+        guard fe10IsNotifying,
+              !initialQuerySent,
+              let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else { return }
+        initialQuerySent = true
+        let queryPacket = buildMoYoungPacket(model: 1, feature: 4, payload: [])
+        writeToGlasses(queryPacket, peripheral: peripheral, characteristic: writeChar)
     }
 
     func triggerAutomaticObservation() {
@@ -83,12 +144,14 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
               peripheral.state == .connected,
               let writeChar = writeCharacteristic else {
             let msg = "Les lunettes BV300 ne sont pas connectées."
+            appendLog("OBS refusée : lunettes non connectées")
             lastDescription = msg
             SpeechManager.shared.speak(msg)
             return
         }
         pendingWifiTransfer = true
         wifiTransferRequested = false
+        appendLog("OBS déclenchée")
         SpeechManager.shared.speak("Prise de photo avec les lunettes.")
         let photoPacket = buildMoYoungPacket(
             model: CecitelConfig.takePhotoModel,
@@ -99,6 +162,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             if self.pendingWifiTransfer && !self.wifiTransferRequested && !self.isProcessing {
+                self.appendLog("Délai 1,5s écoulé -> demande Wi-Fi")
                 self.requestGlassesWifiTransfer()
             }
         }
@@ -120,6 +184,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         wifiPayload.append(contentsOf: passBytes)
         wifiPayload.append(contentsOf: [0x20, 0x09])
         let packet = buildMoYoungPacket(model: 4, feature: 1, payload: wifiPayload)
+        appendLog("Wi-Fi demandé (timeout 30s) SSID=\(CecitelConfig.glassesWifiSSID)")
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
 
         wifiTimeoutTask?.cancel()
@@ -127,6 +192,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled else { return }
             if self.wifiTransferRequested && !self.isProcessing {
+                self.appendLog("TIMEOUT 30s sans FileUrlBase (4,4)")
                 self.disableGlassesWifi()
                 let msg = "Délai dépassé pour la connexion Wi-Fi aux lunettes."
                 self.lastDescription = msg
@@ -143,6 +209,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         guard let peripheral = glassesPeripheral,
               peripheral.state == .connected,
               let writeChar = writeCharacteristic else { return }
+        appendLog("Arrêt Wi-Fi envoyé (4,2)")
         let packet = buildMoYoungPacket(model: 4, feature: 2, payload: [])
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
     }
@@ -160,12 +227,12 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func writeToGlasses(_ data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-        let model = data.count > 4 ? data[4] : 0
-        let feature = data.count > 5 ? data[5] : 0
-        let writeType: CBCharacteristicWriteType = characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        let rawMax = peripheral.maximumWriteValueLength(for: writeType)
-        let chunkSize = rawMax > 0 ? rawMax : 20
-        appendLog("TX m=\(model) f=\(feature) len=\(data.count) chunk=\(chunkSize) \(writeType == .withResponse ? "WR" : "NR")")
+        let bytes = [UInt8](data)
+        let model = bytes.count > 4 ? bytes[4] : 0
+        let feature = bytes.count > 5 ? bytes[5] : 0
+        let writeType = preferredWriteType(for: characteristic)
+        let chunkSize = alignedChunkSize(for: peripheral, writeType: writeType)
+        appendLog("TX m=\(model) f=\(feature) len=\(bytes.count) chunk=\(chunkSize) \(writeType == .withResponse ? "WR" : "NR") [\(hexString(bytes))]")
         txQueue.append((data: data, peripheral: peripheral, characteristic: characteristic))
         if !isTxInFlight {
             pumpNextTxMessage()
@@ -180,9 +247,8 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             pumpNextTxMessage()
             return
         }
-        let writeType: CBCharacteristicWriteType = item.characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        let rawMax = item.peripheral.maximumWriteValueLength(for: writeType)
-        let chunkSize = rawMax > 0 ? rawMax : 20
+        let writeType = preferredWriteType(for: item.characteristic)
+        let chunkSize = alignedChunkSize(for: item.peripheral, writeType: writeType)
         let bytes = [UInt8](item.data)
         var chunks: [Data] = []
         var offset = 0
@@ -216,11 +282,12 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
         if currentTxWriteType == .withoutResponse {
             guard peripheral.canSendWriteWithoutResponse else {
-                appendLog("TX attente buffer BLE...")
+                appendLog("TX NR attente buffer BLE...")
                 return
             }
             let chunk = currentTxChunks.removeFirst()
             peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
+            appendLog("TX NR envoyé (\(chunk.count)o, reste \(currentTxChunks.count))")
             if !currentTxChunks.isEmpty {
                 txResumeTask?.cancel()
                 txResumeTask = Task {
@@ -237,6 +304,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         } else {
             let chunk = currentTxChunks.removeFirst()
             peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+            appendLog("TX WR envoyé (\(chunk.count)o, reste \(currentTxChunks.count))")
         }
     }
 
@@ -271,6 +339,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func handleIncomingBytes(_ bytes: [UInt8]) {
+        appendLog("RX brut len=\(bytes.count) [\(hexString(bytes, limit: 32))]")
         rxBuffer.append(contentsOf: bytes)
         while rxBuffer.count >= 2 {
             var magicIndex: Int?
@@ -282,19 +351,29 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
             guard let start = magicIndex else {
                 if rxBuffer.last == CecitelConfig.moYoungMagic[0] {
+                    let dropped = Array(rxBuffer.dropLast())
+                    if !dropped.isEmpty {
+                        appendLog("RX écarté: [\(hexString(dropped, limit: 24))]")
+                    }
                     rxBuffer = [CecitelConfig.moYoungMagic[0]]
                 } else {
+                    appendLog("RX écarté: [\(hexString(rxBuffer, limit: 24))]")
                     rxBuffer.removeAll()
                 }
                 return
             }
             if start > 0 {
+                let dropped = Array(rxBuffer.prefix(start))
+                appendLog("RX aligné, écarté: [\(hexString(dropped, limit: 24))]")
                 rxBuffer.removeFirst(start)
             }
             guard rxBuffer.count >= 6 else { return }
             let payloadLen = (Int(rxBuffer[3]) << 8) | Int(rxBuffer[2])
             let totalLen = payloadLen + 6
-            guard rxBuffer.count >= totalLen else { return }
+            guard rxBuffer.count >= totalLen else {
+                appendLog("RX partiel \(rxBuffer.count)/\(totalLen)")
+                return
+            }
             let completePacket = Array(rxBuffer.prefix(totalLen))
             rxBuffer.removeFirst(totalLen)
             decodeMoYoungPacket(completePacket)
@@ -306,8 +385,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let model = packet[4]
         let feature = packet[5]
         let payload = Array(packet.dropFirst(6))
-        let hexPreview = payload.prefix(12).map { String(format: "%02X", $0) }.joined(separator: " ")
-        appendLog("RX m=\(model) f=\(feature) len=\(payload.count) [\(hexPreview)]")
+        appendLog("RX trame m=\(model) f=\(feature) len=\(payload.count) [\(hexString(payload, limit: 40))]")
 
         if model == 1 && feature == 4 {
             let fields = parseProtobufVarints(payload)
@@ -316,6 +394,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.photosHDCount = picCount
             if !hasInitialCount {
                 hasInitialCount = true
+                appendLog("Compteur initial Photos HD = \(picCount)")
                 return
             }
             let msg = "Photos HD : \(self.photosHDCount)"
@@ -332,7 +411,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         } else if model == 4 && feature == 4 {
             if let baseUrl = parseProtobufString(payload, fieldNumber: 1) {
                 let normalizedBase = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
-                appendLog("URL: \(normalizedBase)")
+                appendLog("URL FileUrlBase: \(normalizedBase)")
                 Task {
                     await self.downloadLatestPhotoFromGlasses(baseUrl: normalizedBase)
                 }
@@ -355,6 +434,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         do {
             let (configData, configResponse) = try await URLSession.shared.data(from: configURL)
             let configStatus = (configResponse as? HTTPURLResponse)?.statusCode ?? 0
+            appendLog("HTTP media.config = \(configStatus) (\(configData.count)o)")
             guard (200...299).contains(configStatus) else {
                 disableGlassesWifi()
                 let errMsg = "Liste des médias inaccessible sur les lunettes (HTTP \(configStatus))."
@@ -373,6 +453,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
             let (imageData, fileResponse) = try await URLSession.shared.data(from: fileURL)
             let fileStatus = (fileResponse as? HTTPURLResponse)?.statusCode ?? 0
+            appendLog("HTTP photo \(targetFile) = \(fileStatus) (\(imageData.count)o)")
             guard (200...299).contains(fileStatus), let image = UIImage(data: imageData) else {
                 disableGlassesWifi()
                 SpeechManager.shared.speak("Fichier image illisible.")
@@ -385,6 +466,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 deleteRemoteMediaFile(targetFile)
             }
         } catch {
+            appendLog("ERR transfert Wi-Fi: \(error.localizedDescription)")
             disableGlassesWifi()
             let errMsg = "Échec du transfert Wi-Fi depuis les lunettes : \(error.localizedDescription)"
             self.lastDescription = errMsg
@@ -535,11 +617,14 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             switch central.state {
             case .poweredOn:
                 connectionStatus = "Scan Bluetooth actif..."
+                appendLog("BLE poweredOn -> scan")
                 central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
             case .poweredOff:
                 connectionStatus = "Bluetooth désactivé sur l'iPhone."
+                appendLog("BLE poweredOff")
             default:
                 connectionStatus = "Bluetooth indisponible."
+                appendLog("BLE state=\(central.state.rawValue)")
             }
         }
     }
@@ -554,6 +639,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 self.glassesPeripheral = peripheral
                 self.glassesPeripheral?.delegate = self
                 self.connectionStatus = "Connexion à \(name.isEmpty ? "BV300" : name)..."
+                self.appendLog("Découvert: \(name.isEmpty ? "(sans nom)" : name) RSSI=\(RSSI) FEA8=\(hasFEA8)")
                 central.stopScan()
                 central.connect(peripheral, options: nil)
             }
@@ -563,7 +649,10 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
             self.connectionStatus = "Lunettes connectées : \(peripheral.name ?? "BV300")"
+            self.appendLog("Connecté: \(peripheral.name ?? "BV300")")
             self.hasInitialCount = false
+            self.fe10IsNotifying = false
+            self.initialQuerySent = false
             self.wifiTransferRequested = false
             self.pendingWifiTransfer = false
             self.resetTxState()
@@ -573,14 +662,18 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let errText = error?.localizedDescription
         Task { @MainActor in
             self.wifiTimeoutTask?.cancel()
             self.wifiTimeoutTask = nil
             self.resetTxState()
+            self.appendLog("Déconnecté" + (errText.map { ": \($0)" } ?? ""))
             self.connectionStatus = "Lunettes déconnectées. Reconnexion..."
             self.writeCharacteristic = nil
             self.rxBuffer.removeAll()
             self.hasInitialCount = false
+            self.fe10IsNotifying = false
+            self.initialQuerySent = false
             self.wifiTransferRequested = false
             self.pendingWifiTransfer = false
             if central.state == .poweredOn {
@@ -590,6 +683,11 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let errText = error?.localizedDescription
+        if let errText = errText {
+            Task { @MainActor in self.appendLog("ERR services: \(errText)") }
+            return
+        }
         guard let services = peripheral.services else { return }
         for service in services where service.uuid == CecitelConfig.serviceFEA8 {
             peripheral.discoverCharacteristics([CecitelConfig.notifyCharFE10, CecitelConfig.writeCharFE11], for: service)
@@ -597,24 +695,54 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        let errText = error?.localizedDescription
+        if let errText = errText {
+            Task { @MainActor in self.appendLog("ERR chars: \(errText)") }
+            return
+        }
         guard let characteristics = service.characteristics else { return }
         Task { @MainActor in
             for char in characteristics {
+                let propsDesc = self.describeProperties(char.properties)
                 if char.uuid == CecitelConfig.notifyCharFE10 {
+                    self.appendLog("FE10 props=\(propsDesc) (\(char.properties.rawValue))")
                     peripheral.setNotifyValue(true, for: char)
                 } else if char.uuid == CecitelConfig.writeCharFE11 {
                     self.writeCharacteristic = char
                     let nrMax = peripheral.maximumWriteValueLength(for: .withoutResponse)
                     let wrMax = peripheral.maximumWriteValueLength(for: .withResponse)
-                    self.appendLog("FE11 props=\(char.properties.rawValue) NR=\(nrMax) WR=\(wrMax)")
-                    let queryPacket = self.buildMoYoungPacket(model: 1, feature: 4, payload: [])
-                    self.writeToGlasses(queryPacket, peripheral: peripheral, characteristic: char)
+                    self.appendLog("FE11 props=\(propsDesc) (\(char.properties.rawValue)) NR=\(nrMax) WR=\(wrMax)")
+                }
+            }
+            self.sendInitialFileCountIfReady()
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        let isNotifying = characteristic.isNotifying
+        let uuidStr = characteristic.uuid.uuidString
+        let isFE10 = characteristic.uuid == CecitelConfig.notifyCharFE10
+        let errText = error?.localizedDescription
+        Task { @MainActor in
+            if let errText = errText {
+                self.appendLog("NOTIFY ERR \(uuidStr): \(errText)")
+            } else {
+                self.appendLog("NOTIFY \(uuidStr)=\(isNotifying ? "ON" : "OFF")")
+                if isFE10 {
+                    self.fe10IsNotifying = isNotifying
+                    self.sendInitialFileCountIfReady()
                 }
             }
         }
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        let errText = error?.localizedDescription
+        if let errText = errText {
+            let uuidStr = characteristic.uuid.uuidString
+            Task { @MainActor in self.appendLog("RX ERR \(uuidStr): \(errText)") }
+            return
+        }
         guard characteristic.uuid == CecitelConfig.notifyCharFE10,
               let data = characteristic.value, !data.isEmpty else { return }
         let bytes = [UInt8](data)
@@ -624,23 +752,30 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        let errText = error?.localizedDescription
+        let charUUID = characteristic.uuid
+        let periphID = peripheral.identifier
         Task { @MainActor in
             guard self.isTxInFlight,
                   self.currentTxWriteType == .withResponse,
-                  characteristic.uuid == self.currentTxCharacteristic?.uuid else { return }
-            if let error = error {
-                self.appendLog("TX ERR: \(error.localizedDescription)")
+                  charUUID == self.currentTxCharacteristic?.uuid,
+                  periphID == self.currentTxPeripheral?.identifier else { return }
+            if let errText = errText {
+                self.appendLog("TX WR ERR: \(errText)")
                 self.currentTxChunks.removeAll()
+            } else {
+                self.appendLog("TX WR OK (reste \(self.currentTxChunks.count))")
             }
             self.sendNextTxChunk()
         }
     }
 
     nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        let periphID = peripheral.identifier
         Task { @MainActor in
             guard self.isTxInFlight,
                   self.currentTxWriteType == .withoutResponse,
-                  self.currentTxPeripheral?.identifier == peripheral.identifier else { return }
+                  self.currentTxPeripheral?.identifier == periphID else { return }
             self.txResumeTask?.cancel()
             self.txResumeTask = nil
             self.sendNextTxChunk()
@@ -679,49 +814,69 @@ struct ContentView: View {
     @StateObject private var coordinator = CecitelCoordinator.shared
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 10) {
             Text("Cécitel")
-                .font(.largeTitle.bold())
+                .font(.title.bold())
                 .accessibilityAddTraits(.isHeader)
             Text(coordinator.connectionStatus)
-                .font(.headline)
+                .font(.subheadline)
                 .multilineTextAlignment(.center)
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 Text("Photos HD")
-                    .font(.title2)
+                    .font(.headline)
                 Text("\(coordinator.photosHDCount)")
-                    .font(.system(size: 64, weight: .heavy, design: .rounded))
+                    .font(.system(size: 48, weight: .heavy, design: .rounded))
             }
-            .padding()
+            .padding(10)
             .frame(maxWidth: .infinity)
             .background(Color(.secondarySystemBackground))
-            .cornerRadius(16)
+            .cornerRadius(14)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Compteur Photos HD : \(coordinator.photosHDCount)")
             Button(action: {
                 coordinator.triggerAutomaticObservation()
             }) {
                 Text(coordinator.isProcessing ? "Analyse en cours..." : "Observer maintenant")
-                    .font(.title.bold())
+                    .font(.title2.bold())
                     .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 110, maxHeight: .infinity)
                     .background(coordinator.isProcessing ? Color.gray : Color.blue)
-                    .cornerRadius(20)
+                    .cornerRadius(18)
             }
             .disabled(coordinator.isProcessing)
             .accessibilityHint("Active le comportement automatique unique de capture et description vocale.")
             Text(coordinator.lastDescription)
-                .font(.body)
-                .lineLimit(4)
+                .font(.footnote)
+                .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if !coordinator.bleLog.isEmpty {
-                Text(coordinator.bleLog)
+            ScrollView {
+                Text(coordinator.fullLogText.isEmpty ? "Journal BLE vide." : coordinator.fullLogText)
                     .font(.caption2.monospaced())
-                    .lineLimit(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
                     .padding(8)
-                    .background(Color(.tertiarySystemBackground))
-                    .cornerRadius(8)
+            }
+            .frame(height: 110)
+            .background(Color(.tertiarySystemBackground))
+            .cornerRadius(8)
+            HStack(spacing: 10) {
+                Button(action: {
+                    coordinator.copyLog()
+                }) {
+                    Label("Copier le journal", systemImage: "doc.on.doc")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .disabled(coordinator.fullLogText.isEmpty)
+                ShareLink(item: coordinator.fullLogText) {
+                    Label("Partager le journal", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .disabled(coordinator.fullLogText.isEmpty)
             }
         }
         .padding()
