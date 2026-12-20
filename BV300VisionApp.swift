@@ -22,10 +22,10 @@ final class SpeechManager: NSObject, ObservableObject {
     static let shared = SpeechManager()
     private let synthesizer = AVSpeechSynthesizer()
 
-    func speak(_ text: String) {
+    func speak(_ text: String, interrupt: Bool = true) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if synthesizer.isSpeaking {
+        if interrupt && synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         do {
@@ -75,17 +75,31 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var initialQuerySent: Bool = false
     private var hasRequestedInitialBattery: Bool = false
 
+    private var batteryCharging: Bool? = nil
+    private var batteryChargeFull: Bool? = nil
+    private var batteryLowThreshold: Int = 20
+    private var batteryPowerOffThreshold: Int = 5
+    private var hasAnnouncedLowBattery: Bool = false
+    private var hasAnnouncedCriticalBattery: Bool = false
+
     private var isGlassesBusy: Bool = false
     private var awaitingCaptureCompletion: Bool = false
     private var sawCaptureActivity: Bool = false
     private var sawFileCountIncrement: Bool = false
     private var wifiTransferRequested: Bool = false
+    private var wifiHeartbeatAlive: Bool = false
+    private var wifiHeartbeatCounter: UInt64 = 1
+    private var lastWifiDisableSentAt: Date? = nil
     private var wifiDeadline: Date?
+
+    private var pendingDeleteQueue: [String] = []
+    private var lastDeletedFileName: String? = nil
 
     private var batteryFallbackTask: Task<Void, Never>?
     private var captureFallbackTask: Task<Void, Never>?
     private var wifiScheduleTask: Task<Void, Never>?
     private var wifiTimeoutTask: Task<Void, Never>?
+    private var deleteFallbackTask: Task<Void, Never>?
 
     private var txQueue: [(data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic)] = []
     private var currentTxChunks: [Data] = []
@@ -142,6 +156,15 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         return names.isEmpty ? "NONE" : names.joined(separator: ",")
     }
 
+    private func describeWifiErrorCode(_ code: UInt32) -> String {
+        switch code {
+        case 3: return "mémoire des lunettes pleine (code 3)"
+        case 8: return "batterie des lunettes trop faible (code 8)"
+        case 9: return "lunettes occupées (code 9)"
+        default: return "code \(code)"
+        }
+    }
+
     private func preferredWriteType(for characteristic: CBCharacteristic) -> CBCharacteristicWriteType {
         if characteristic.properties.contains(.write) {
             return .withResponse
@@ -170,7 +193,24 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         hasRequestedInitialBattery = false
         batteryLevel = nil
         batteryVoltageMv = nil
+        batteryCharging = nil
+        batteryChargeFull = nil
+        batteryLowThreshold = 20
+        batteryPowerOffThreshold = 5
+        hasAnnouncedLowBattery = false
+        hasAnnouncedCriticalBattery = false
         lastBatteryUpdate = nil
+    }
+
+    private func resetDeleteState(logIfCancelled: Bool) {
+        deleteFallbackTask?.cancel()
+        deleteFallbackTask = nil
+        if logIfCancelled && (!pendingDeleteQueue.isEmpty || lastDeletedFileName != nil) {
+            let names = ([lastDeletedFileName].compactMap { $0 } + pendingDeleteQueue).joined(separator: ", ")
+            appendLog("Suppression annulée suite à déconnexion : \(names)")
+        }
+        pendingDeleteQueue.removeAll()
+        lastDeletedFileName = nil
     }
 
     private func scheduleWifiTransfer(afterNanoseconds delay: UInt64, reason: String) {
@@ -188,6 +228,21 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 return
             }
             self.requestGlassesWifiTransfer()
+        }
+    }
+
+    private func scheduleDeleteFallback() {
+        deleteFallbackTask?.cancel()
+        deleteFallbackTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self.deleteFallbackTask = nil
+            guard !self.pendingDeleteQueue.isEmpty else { return }
+            if self.isGlassesBusy {
+                self.appendLog("Suppression différée : lunettes encore occupées")
+                return
+            }
+            self.flushPendingDeleteIfReady(reason: "fallback 4s", allowOverrideWifiStop: true)
         }
     }
 
@@ -210,6 +265,18 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 self.requestBatteryInfo(reason: "fallback 2s")
             }
         }
+    }
+
+    private func requestFileCountRefresh(reason: String) {
+        guard !isGlassesBusy,
+              !wifiTransferRequested,
+              !awaitingCaptureCompletion,
+              let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else { return }
+        appendLog("Rafraîchissement FileCount (1,4) : \(reason)")
+        let queryPacket = buildMoYoungPacket(model: 1, feature: 4, payload: [])
+        writeToGlasses(queryPacket, peripheral: peripheral, characteristic: writeChar)
     }
 
     func requestBatteryInfo(reason: String) {
@@ -249,11 +316,15 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
         batteryFallbackTask?.cancel()
         batteryFallbackTask = nil
+        deleteFallbackTask?.cancel()
+        deleteFallbackTask = nil
         cancelCaptureTasks()
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = nil
         wifiDeadline = nil
         wifiTransferRequested = false
+        wifiHeartbeatAlive = false
+        wifiHeartbeatCounter = 1
         awaitingCaptureCompletion = true
         sawCaptureActivity = false
         sawFileCountIncrement = false
@@ -295,6 +366,9 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         cancelCaptureTasks()
         awaitingCaptureCompletion = false
         wifiTransferRequested = true
+        wifiHeartbeatAlive = true
+        wifiHeartbeatCounter = 1
+        lastWifiDisableSentAt = nil
         let ssidBytes = Array(CecitelConfig.glassesWifiSSID.utf8)
         let passBytes = Array(CecitelConfig.glassesWifiPassword.utf8)
         var wifiPayload: [UInt8] = [0x08, 0x00, 0x12]
@@ -340,27 +414,73 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         wifiTimeoutTask = nil
         wifiDeadline = nil
         wifiTransferRequested = false
+        wifiHeartbeatAlive = false
+        wifiHeartbeatCounter = 1
         awaitingCaptureCompletion = false
         sawCaptureActivity = false
         sawFileCountIncrement = false
         guard let peripheral = glassesPeripheral,
               peripheral.state == .connected,
               let writeChar = writeCharacteristic else { return }
+        lastWifiDisableSentAt = Date()
         appendLog("Arrêt Wi-Fi envoyé (4,2)")
         let packet = buildMoYoungPacket(model: 4, feature: 2, payload: [])
         writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
     }
 
-    private func deleteRemoteMediaFile(_ fileName: String) {
+    private func sendHeartbeatResponse() {
         guard let peripheral = glassesPeripheral,
               peripheral.state == .connected,
               let writeChar = writeCharacteristic else { return }
+        if wifiHeartbeatAlive {
+            let count = wifiHeartbeatCounter
+            wifiHeartbeatCounter += 1
+            var payload: [UInt8] = [0x08]
+            payload.append(contentsOf: encodeVarint(count))
+            appendLog("HeartBeat réponse (1,10) count=\(count)")
+            let packet = buildMoYoungPacket(model: 1, feature: 10, payload: payload)
+            writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
+        } else {
+            if let stoppedAt = lastWifiDisableSentAt, Date().timeIntervalSince(stoppedAt) < 5.0 {
+                appendLog("HeartBeat (1,10) ignoré (arrêt Wi-Fi récent)")
+                return
+            }
+            appendLog("HeartBeat (1,10) hors session Wi-Fi -> arrêt Wi-Fi (4,2)")
+            disableGlassesWifi()
+        }
+    }
+
+    private func flushPendingDeleteIfReady(reason: String, allowOverrideWifiStop: Bool = false) {
+        guard !pendingDeleteQueue.isEmpty,
+              lastDeletedFileName == nil,
+              !isGlassesBusy,
+              !wifiTransferRequested,
+              !awaitingCaptureCompletion,
+              let peripheral = glassesPeripheral,
+              peripheral.state == .connected,
+              let writeChar = writeCharacteristic else { return }
+        let busyWithWifiStop = (activeTxCommand?.model == 4 && activeTxCommand?.feature == 2)
+        let busyWithDelete = (activeTxCommand?.model == 4 && activeTxCommand?.feature == 3)
+        if busyWithDelete { return }
+        if busyWithWifiStop && !allowOverrideWifiStop { return }
+        if busyWithWifiStop && allowOverrideWifiStop {
+            activeTxCommand = nil
+        }
+        deleteFallbackTask?.cancel()
+        deleteFallbackTask = nil
+        let target = pendingDeleteQueue.removeFirst()
+        lastDeletedFileName = target
+        appendLog("Suppression photo demandée (\(reason)) : \(target)")
+        deleteRemoteMediaFile(target, peripheral: peripheral, characteristic: writeChar)
+    }
+
+    private func deleteRemoteMediaFile(_ fileName: String, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
         let nameBytes = Array(fileName.utf8)
         var payload: [UInt8] = [0x08, 0x01, 0x12]
         payload.append(contentsOf: encodeVarint(UInt64(nameBytes.count)))
         payload.append(contentsOf: nameBytes)
         let packet = buildMoYoungPacket(model: 4, feature: 3, payload: payload)
-        writeToGlasses(packet, peripheral: peripheral, characteristic: writeChar)
+        writeToGlasses(packet, peripheral: peripheral, characteristic: characteristic)
     }
 
     private func writeToGlasses(_ data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
@@ -521,19 +641,74 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
     }
 
+    private func evaluateLowBatteryAlert(level: Int) {
+        let lowThreshold = batteryLowThreshold
+        let criticalThreshold = min(max(batteryPowerOffThreshold + 5, 10), max(lowThreshold - 1, 1))
+        let isCharging = (batteryCharging == true)
+
+        if level >= lowThreshold + 5 {
+            hasAnnouncedLowBattery = false
+            hasAnnouncedCriticalBattery = false
+            return
+        }
+        if level >= criticalThreshold + 5 {
+            hasAnnouncedCriticalBattery = false
+        }
+        if isCharging {
+            return
+        }
+        guard !isProcessing, !awaitingCaptureCompletion, !wifiTransferRequested else {
+            return
+        }
+        if level <= criticalThreshold {
+            if !hasAnnouncedCriticalBattery {
+                hasAnnouncedCriticalBattery = true
+                hasAnnouncedLowBattery = true
+                let msg = "Alerte critique : batterie des lunettes à \(level) pour cent. Rechargez-les immédiatement."
+                appendLog("Alerte batterie critique (\(level)%, seuil=\(criticalThreshold)%)")
+                SpeechManager.shared.speak(msg, interrupt: false)
+            }
+        } else if level <= lowThreshold {
+            if !hasAnnouncedLowBattery {
+                hasAnnouncedLowBattery = true
+                let msg = "Attention, batterie des lunettes faible : \(level) pour cent. Pensez à les recharger."
+                appendLog("Alerte batterie faible (\(level)%, seuil=\(lowThreshold)%)")
+                SpeechManager.shared.speak(msg, interrupt: false)
+            }
+        }
+    }
+
     private func decodeBatteryInfo(_ payload: [UInt8]) {
         let fields = parseProtobufVarints(payload)
-        let rawSummary = fields.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
-        appendLog("BatteryInfo brut: \(rawSummary)")
-        if let level = fields[2], (0...100).contains(level) {
-            batteryLevel = level
+        if let chargingRaw = fields[1] {
+            batteryCharging = (chargingRaw != 0)
+        }
+        if let lowRaw = fields[4], (1...50).contains(lowRaw) {
+            batteryLowThreshold = lowRaw
+        }
+        if let offRaw = fields[5], (1...25).contains(offRaw) {
+            batteryPowerOffThreshold = offRaw
+        }
+        if let fullRaw = fields[7] {
+            batteryChargeFull = (fullRaw != 0)
         }
         if let rawVoltage = fields[3], (2500...5000).contains(rawVoltage) {
             batteryVoltageMv = rawVoltage
         }
+        if let level = fields[2], (0...100).contains(level) {
+            batteryLevel = level
+        }
+        let lvlText = batteryLevel.map { "\($0)%" } ?? "?"
+        let voltText = batteryVoltageMv.map { "\($0)mV" } ?? "?"
+        let chargeText = fields[1].map { "\($0)" } ?? "?"
+        let fullText = fields[7].map { "\($0)" } ?? "?"
+        appendLog("BatteryInfo: \(lvlText) \(voltText) charge=\(chargeText) plein=\(fullText) seuilBas=\(batteryLowThreshold) seuilOff=\(batteryPowerOffThreshold)")
         lastBatteryUpdate = Date()
         batteryFallbackTask?.cancel()
         batteryFallbackTask = nil
+        if let level = batteryLevel {
+            evaluateLowBatteryAlert(level: level)
+        }
     }
 
     private func decodeMoYoungPacket(_ packet: [UInt8]) {
@@ -549,6 +724,16 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             activeTxCommand = nil
             if payload.isEmpty {
                 appendLog("ACK OK pour \(cmdLabel)")
+                if cmd?.model == 4 && cmd?.feature == 3 {
+                    let deleted = lastDeletedFileName ?? "?"
+                    lastDeletedFileName = nil
+                    appendLog("Photo supprimée des lunettes : \(deleted)")
+                    if !pendingDeleteQueue.isEmpty {
+                        flushPendingDeleteIfReady(reason: "suite file")
+                    } else {
+                        requestFileCountRefresh(reason: "après suppression")
+                    }
+                }
             } else if payload.count == 4 {
                 let code = UInt32(payload[0])
                     | (UInt32(payload[1]) << 8)
@@ -560,10 +745,20 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     wifiTimeoutTask = nil
                     wifiDeadline = nil
                     wifiTransferRequested = false
+                    wifiHeartbeatAlive = false
+                    wifiHeartbeatCounter = 1
                     awaitingCaptureCompletion = false
-                    let msg = "Commande Wi-Fi refusée par les lunettes (code \(code))."
+                    let msg = "Commande Wi-Fi refusée : \(describeWifiErrorCode(code))."
                     lastDescription = msg
                     SpeechManager.shared.speak(msg)
+                } else if cmd?.model == 4 && cmd?.feature == 3 {
+                    let failedFile = lastDeletedFileName ?? "?"
+                    lastDeletedFileName = nil
+                    appendLog("Échec suppression photo (\(failedFile)) code=\(code)")
+                    SpeechManager.shared.speak("Attention, la photo n'a pas pu être effacée des lunettes.", interrupt: false)
+                    if !pendingDeleteQueue.isEmpty {
+                        flushPendingDeleteIfReady(reason: "suite après erreur")
+                    }
                 } else if cmd?.model == CecitelConfig.takePhotoModel && cmd?.feature == CecitelConfig.takePhotoFeature {
                     cancelCaptureTasks()
                     awaitingCaptureCompletion = false
@@ -611,10 +806,12 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                         scheduleWifiTransfer(afterNanoseconds: 800_000_000, reason: "FileCount idle")
                     }
                 }
+            } else if picCount < previousCount {
+                appendLog("FileCount mis à jour : \(previousCount)->\(picCount)")
             }
         } else if model == 1 && feature == 9 {
             let fields = parseProtobufVarints(payload)
-            let activeFields = fields.filter { $0.value != 0 }.sorted { $0.key < $1.key }
+            let activeFields = fields.filter { $0.value != 0 }.sorted { $0.key < $0.key }
             let wasBusy = isGlassesBusy
             isGlassesBusy = !activeFields.isEmpty
             if activeFields.isEmpty {
@@ -632,13 +829,19 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     wifiScheduleTask = nil
                     appendLog("Planification Wi-Fi annulée : lunettes actives")
                 }
-            } else if awaitingCaptureCompletion && (sawCaptureActivity || sawFileCountIncrement) && !wifiTransferRequested && !isProcessing {
-                if sawFileCountIncrement {
-                    scheduleWifiTransfer(afterNanoseconds: 600_000_000, reason: "idle après FileCount")
-                } else if wasBusy {
-                    scheduleWifiTransfer(afterNanoseconds: 1_000_000_000, reason: "idle après capture")
+            } else {
+                if awaitingCaptureCompletion && (sawCaptureActivity || sawFileCountIncrement) && !wifiTransferRequested && !isProcessing {
+                    if sawFileCountIncrement {
+                        scheduleWifiTransfer(afterNanoseconds: 600_000_000, reason: "idle après FileCount")
+                    } else if wasBusy {
+                        scheduleWifiTransfer(afterNanoseconds: 1_000_000_000, reason: "idle après capture")
+                    }
+                } else if !pendingDeleteQueue.isEmpty && !wifiTransferRequested && !awaitingCaptureCompletion {
+                    flushPendingDeleteIfReady(reason: "idle après 4,2")
                 }
             }
+        } else if model == 1 && feature == 10 {
+            sendHeartbeatResponse()
         } else if model == 4 && feature == 6 {
             let msg = "Wi-Fi des lunettes activé, attente de l'adresse..."
             self.lastDescription = msg
@@ -695,12 +898,13 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 SpeechManager.shared.speak("Fichier image illisible.")
                 return
             }
-            disableGlassesWifi()
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            let success = await analyzeImageWithBV300API(image)
-            if success {
-                deleteRemoteMediaFile(targetFile)
+            if !pendingDeleteQueue.contains(targetFile) {
+                pendingDeleteQueue.append(targetFile)
             }
+            disableGlassesWifi()
+            scheduleDeleteFallback()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await analyzeImageWithBV300API(image)
         } catch {
             appendLog("ERR transfert Wi-Fi: \(error.localizedDescription)")
             disableGlassesWifi()
@@ -890,11 +1094,15 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.fe10IsNotifying = false
             self.initialQuerySent = false
             self.resetBatteryState()
+            self.resetDeleteState(logIfCancelled: false)
             self.isGlassesBusy = false
             self.awaitingCaptureCompletion = false
             self.sawCaptureActivity = false
             self.sawFileCountIncrement = false
             self.wifiTransferRequested = false
+            self.wifiHeartbeatAlive = false
+            self.wifiHeartbeatCounter = 1
+            self.lastWifiDisableSentAt = nil
             self.wifiDeadline = nil
             self.cancelCaptureTasks()
             self.wifiTimeoutTask?.cancel()
@@ -913,6 +1121,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.wifiTimeoutTask = nil
             self.wifiDeadline = nil
             self.resetBatteryState()
+            self.resetDeleteState(logIfCancelled: true)
             self.resetTxState()
             self.appendLog("Déconnecté" + (errText.map { ": \($0)" } ?? ""))
             self.connectionStatus = "Lunettes déconnectées. Reconnexion..."
@@ -926,6 +1135,9 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.sawCaptureActivity = false
             self.sawFileCountIncrement = false
             self.wifiTransferRequested = false
+            self.wifiHeartbeatAlive = false
+            self.wifiHeartbeatCounter = 1
+            self.lastWifiDisableSentAt = nil
             if central.state == .poweredOn {
                 central.scanForPeripherals(withServices: nil, options: nil)
             }
