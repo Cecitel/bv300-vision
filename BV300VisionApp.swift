@@ -91,6 +91,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var wifiHeartbeatCounter: UInt64 = 1
     private var lastWifiDisableSentAt: Date? = nil
     private var wifiDeadline: Date?
+    private var hasPromptedReturnToForeground: Bool = false
 
     private var pendingDeleteQueue: [String] = []
     private var lastDeletedFileName: String? = nil
@@ -106,7 +107,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var currentTxPeripheral: CBPeripheral?
     private var currentTxCharacteristic: CBCharacteristic?
     private var currentTxWriteType: CBCharacteristicWriteType = .withResponse
-    private var activeTxCommand: (model: UInt8, feature: UInt8)?
+    private var pendingAckQueue: [(model: UInt8, feature: UInt8)] = []
     private var isTxInFlight: Bool = false
     private var txResumeTask: Task<Void, Never>?
 
@@ -128,8 +129,8 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private func appendLog(_ line: String) {
         let ts = Self.logTimeFormatter.string(from: Date())
         logEntries.append("[\(ts)] \(line)")
-        if logEntries.count > 200 {
-            logEntries.removeFirst(logEntries.count - 200)
+        if logEntries.count > 300 {
+            logEntries.removeFirst(logEntries.count - 300)
         }
         fullLogText = logEntries.joined(separator: "\n")
     }
@@ -142,6 +143,15 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     private func hexString(_ bytes: [UInt8], limit: Int = 64) -> String {
         bytes.prefix(limit).map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    private func appStateLabel() -> String {
+        switch UIApplication.shared.applicationState {
+        case .active: return "fg"
+        case .inactive: return "inact"
+        case .background: return "bg"
+        @unknown default: return "?"
+        }
     }
 
     private func describeProperties(_ props: CBCharacteristicProperties) -> String {
@@ -163,6 +173,53 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         case 9: return "lunettes occupées (code 9)"
         default: return "code \(code)"
         }
+    }
+
+    private func describeWifiState(_ state: Int) -> String {
+        switch state {
+        case 0: return "actif"
+        case 1: return "batterie trop faible"
+        case 2: return "délai dépassé"
+        case 3: return "lunettes occupées"
+        case 4: return "mémoire pleine"
+        default: return "erreur (\(state))"
+        }
+    }
+
+    private func isRetryableNetworkError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        switch nsError.code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorTimedOut,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorCannotFindHost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorResourceUnavailable,
+             NSURLErrorInternationalRoamingOff,
+             NSURLErrorDataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func buildMediaFileURL(baseUrl: String, targetFile: String) -> URL? {
+        let trimmed = targetFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        let relative = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
+        if let directURL = URL(string: baseUrl + relative) {
+            return directURL
+        }
+        if let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+            return URL(string: baseUrl + encoded)
+        }
+        return nil
     }
 
     private func preferredWriteType(for characteristic: CBCharacteristic) -> CBCharacteristicWriteType {
@@ -459,12 +516,12 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
               let peripheral = glassesPeripheral,
               peripheral.state == .connected,
               let writeChar = writeCharacteristic else { return }
-        let busyWithWifiStop = (activeTxCommand?.model == 4 && activeTxCommand?.feature == 2)
-        let busyWithDelete = (activeTxCommand?.model == 4 && activeTxCommand?.feature == 3)
+        let busyWithWifiStop = pendingAckQueue.contains { $0.model == 4 && $0.feature == 2 }
+        let busyWithDelete = pendingAckQueue.contains { $0.model == 4 && $0.feature == 3 }
         if busyWithDelete { return }
         if busyWithWifiStop && !allowOverrideWifiStop { return }
         if busyWithWifiStop && allowOverrideWifiStop {
-            activeTxCommand = nil
+            pendingAckQueue.removeAll { $0.model == 4 && $0.feature == 2 }
         }
         deleteFallbackTask?.cancel()
         deleteFallbackTask = nil
@@ -508,7 +565,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let chunkSize = alignedChunkSize(for: item.peripheral, writeType: writeType)
         let bytes = [UInt8](item.data)
         if bytes.count >= 6 {
-            activeTxCommand = (model: bytes[4], feature: bytes[5])
+            pendingAckQueue.append((model: bytes[4], feature: bytes[5]))
         }
         var chunks: [Data] = []
         var offset = 0
@@ -575,7 +632,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         currentTxChunks.removeAll()
         currentTxPeripheral = nil
         currentTxCharacteristic = nil
-        activeTxCommand = nil
+        pendingAckQueue.removeAll()
         isTxInFlight = false
     }
 
@@ -719,9 +776,8 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         appendLog("RX trame m=\(model) f=\(feature) len=\(payload.count) [\(hexString(payload, limit: 40))]")
 
         if model == 0xFF && feature == 0 {
-            let cmd = activeTxCommand
+            let cmd = pendingAckQueue.isEmpty ? nil : pendingAckQueue.removeFirst()
             let cmdLabel = cmd.map { "(\($0.model),\($0.feature))" } ?? "(?)"
-            activeTxCommand = nil
             if payload.isEmpty {
                 appendLog("ACK OK pour \(cmdLabel)")
                 if cmd?.model == 4 && cmd?.feature == 3 {
@@ -773,13 +829,13 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
 
         if model == 1 && feature == 1 {
-            if activeTxCommand?.model == 1 && activeTxCommand?.feature == 1 {
-                activeTxCommand = nil
+            if let idx = pendingAckQueue.firstIndex(where: { $0.model == 1 && $0.feature == 1 }) {
+                pendingAckQueue.remove(at: idx)
             }
             decodeBatteryInfo(payload)
         } else if model == 1 && feature == 4 {
-            if activeTxCommand?.model == 1 && activeTxCommand?.feature == 4 {
-                activeTxCommand = nil
+            if let idx = pendingAckQueue.firstIndex(where: { $0.model == 1 && $0.feature == 4 }) {
+                pendingAckQueue.remove(at: idx)
             }
             let fields = parseProtobufVarints(payload)
             let previousCount = self.photosHDCount
@@ -843,13 +899,29 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         } else if model == 1 && feature == 10 {
             sendHeartbeatResponse()
         } else if model == 4 && feature == 6 {
-            let msg = "Wi-Fi des lunettes activé, attente de l'adresse..."
-            self.lastDescription = msg
-            SpeechManager.shared.speak("Wi-Fi des lunettes activé.")
+            let fields = parseProtobufVarints(payload)
+            let wifiState = fields[1] ?? 0
+            appendLog("Wi-Fi lunettes (4,6) état=\(wifiState) (\(describeWifiState(wifiState)))")
+            if wifiState == 0 {
+                let msg = "Wi-Fi des lunettes activé, attente de l'adresse..."
+                self.lastDescription = msg
+                SpeechManager.shared.speak("Wi-Fi des lunettes activé.")
+            } else {
+                wifiTimeoutTask?.cancel()
+                wifiTimeoutTask = nil
+                wifiDeadline = nil
+                wifiTransferRequested = false
+                wifiHeartbeatAlive = false
+                wifiHeartbeatCounter = 1
+                awaitingCaptureCompletion = false
+                let msg = "Échec d'activation du Wi-Fi des lunettes : \(describeWifiState(wifiState))."
+                self.lastDescription = msg
+                SpeechManager.shared.speak(msg)
+            }
         } else if model == 4 && feature == 4 {
             if let baseUrl = parseProtobufString(payload, fieldNumber: 1) {
                 let normalizedBase = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
-                appendLog("URL FileUrlBase: \(normalizedBase)")
+                appendLog("URL FileUrlBase: \(normalizedBase) [\(appStateLabel())]")
                 Task {
                     await self.downloadLatestPhotoFromGlasses(baseUrl: normalizedBase)
                 }
@@ -859,11 +931,78 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
     }
 
+    private func fetchFromGlassesWithRetry(
+        url: URL,
+        label: String,
+        maxDuration: TimeInterval,
+        initialDelayNanoseconds: UInt64
+    ) async throws -> (data: Data, statusCode: Int) {
+        if initialDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: initialDelayNanoseconds)
+        }
+        let deadline = Date().addingTimeInterval(maxDuration)
+        var attempt = 0
+        while true {
+            guard !Task.isCancelled, glassesPeripheral?.state == .connected else {
+                throw CancellationError()
+            }
+            attempt += 1
+            let config = URLSessionConfiguration.ephemeral
+            config.allowsCellularAccess = false
+            config.waitsForConnectivity = false
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            config.timeoutIntervalForRequest = 6
+            config.timeoutIntervalForResource = 10
+            let session = URLSession(configuration: config)
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.timeoutInterval = 6
+            request.setValue("close", forHTTPHeaderField: "Connection")
+            do {
+                let (data, response) = try await session.data(for: request)
+                session.invalidateAndCancel()
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 503 && Date() < deadline {
+                    appendLog("HTTP \(label) essai \(attempt) = 503 [\(appStateLabel())], nouvelle tentative")
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                if attempt > 1 {
+                    appendLog("HTTP \(label) réussi à l'essai \(attempt) [\(appStateLabel())]")
+                }
+                return (data, status)
+            } catch {
+                session.invalidateAndCancel()
+                let nsError = error as NSError
+                let underlying = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError).map { " sub=\($0.domain):\($0.code)" } ?? ""
+                appendLog("HTTP \(label) essai \(attempt) ERR \(nsError.code)\(underlying) [\(appStateLabel())] : \(nsError.localizedDescription)")
+                if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
+                    appendLog("ATS bloque HTTP local (vérifiez NSAllowsLocalNetworking dans Info.plist)")
+                    throw error
+                }
+                if nsError.domain == NSURLErrorDomain &&
+                    nsError.code == NSURLErrorNotConnectedToInternet &&
+                    UIApplication.shared.applicationState != .active &&
+                    !hasPromptedReturnToForeground {
+                    hasPromptedReturnToForeground = true
+                    SpeechManager.shared.speak("Revenez dans Cécitel Vision pour transférer la photo.", interrupt: false)
+                }
+                if !isRetryableNetworkError(error) || Date() >= deadline {
+                    throw error
+                }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+        }
+    }
+
     private func downloadLatestPhotoFromGlasses(baseUrl: String) async {
         guard !isProcessing else { return }
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = nil
         wifiDeadline = nil
+        hasPromptedReturnToForeground = false
         isProcessing = true
         defer { self.isProcessing = false }
         guard let configURL = URL(string: baseUrl + "media.config") else {
@@ -871,8 +1010,12 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             return
         }
         do {
-            let (configData, configResponse) = try await URLSession.shared.data(from: configURL)
-            let configStatus = (configResponse as? HTTPURLResponse)?.statusCode ?? 0
+            let (configData, configStatus) = try await fetchFromGlassesWithRetry(
+                url: configURL,
+                label: "media.config",
+                maxDuration: 25,
+                initialDelayNanoseconds: 800_000_000
+            )
             appendLog("HTTP media.config = \(configStatus) (\(configData.count)o)")
             guard (200...299).contains(configStatus) else {
                 disableGlassesWifi()
@@ -882,16 +1025,28 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 return
             }
             let configText = String(data: configData, encoding: .utf8) ?? ""
-            let files = configText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let preview = configText
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: " | ")
+                .prefix(120)
+            appendLog("media.config contenu: \(preview)")
+            let files = configText
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             let jpgFiles = files.filter { $0.lowercased().hasSuffix(".jpg") || $0.lowercased().hasSuffix(".jpeg") }
             guard let targetFile = jpgFiles.last ?? files.last,
-                  let fileURL = URL(string: baseUrl + targetFile) else {
+                  let fileURL = buildMediaFileURL(baseUrl: baseUrl, targetFile: targetFile) else {
                 disableGlassesWifi()
                 SpeechManager.shared.speak("Aucune photo trouvée sur les lunettes.")
                 return
             }
-            let (imageData, fileResponse) = try await URLSession.shared.data(from: fileURL)
-            let fileStatus = (fileResponse as? HTTPURLResponse)?.statusCode ?? 0
+            let (imageData, fileStatus) = try await fetchFromGlassesWithRetry(
+                url: fileURL,
+                label: targetFile,
+                maxDuration: 15,
+                initialDelayNanoseconds: 0
+            )
             appendLog("HTTP photo \(targetFile) = \(fileStatus) (\(imageData.count)o)")
             guard (200...299).contains(fileStatus), let image = UIImage(data: imageData) else {
                 disableGlassesWifi()
@@ -903,14 +1058,24 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
             disableGlassesWifi()
             scheduleDeleteFallback()
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             _ = await analyzeImageWithBV300API(image)
-        } catch {
-            appendLog("ERR transfert Wi-Fi: \(error.localizedDescription)")
+        } catch is CancellationError {
+            appendLog("Transfert Wi-Fi annulé (déconnexion)")
             disableGlassesWifi()
-            let errMsg = "Échec du transfert Wi-Fi depuis les lunettes : \(error.localizedDescription)"
+        } catch {
+            let nsError = error as NSError
+            appendLog("ERR transfert Wi-Fi final (\(nsError.code)): \(nsError.localizedDescription)")
+            disableGlassesWifi()
+            let errMsg = "Échec du transfert Wi-Fi depuis les lunettes : \(nsError.localizedDescription)"
             self.lastDescription = errMsg
-            SpeechManager.shared.speak("Échec du transfert Wi-Fi depuis les lunettes.")
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
+                SpeechManager.shared.speak("Accès HTTP local bloqué par la configuration Info.plist.")
+            } else if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNotConnectedToInternet {
+                SpeechManager.shared.speak("Transfert Wi-Fi impossible. Vérifiez l'autorisation Réseau local dans les réglages de l'iPhone.")
+            } else {
+                SpeechManager.shared.speak("Échec du transfert Wi-Fi depuis les lunettes.")
+            }
         }
     }
 
@@ -996,7 +1161,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             return false
         }
         do {
-            let result = try await sendToBV300API(jpegData: jpegData, mode: "standard")
+            let result = try await sendToBV300APIWithRetry(jpegData: jpegData, mode: "standard")
             self.lastDescription = result.text
             SpeechManager.shared.speak(result.text)
             return result.success
@@ -1005,6 +1170,25 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.lastDescription = errMsg
             SpeechManager.shared.speak(errMsg)
             return false
+        }
+    }
+
+    private func sendToBV300APIWithRetry(jpegData: Data, mode: String) async throws -> (text: String, success: Bool) {
+        let deadline = Date().addingTimeInterval(20)
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                return try await sendToBV300API(jpegData: jpegData, mode: mode)
+            } catch {
+                let nsError = error as NSError
+                let underlying = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError).map { " sub=\($0.domain):\($0.code)" } ?? ""
+                appendLog("API essai \(attempt) ERR \(nsError.code)\(underlying) [\(appStateLabel())] : \(nsError.localizedDescription)")
+                if !isRetryableNetworkError(error) || Date() >= deadline {
+                    throw error
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
         }
     }
 
@@ -1023,12 +1207,23 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
         var request = URLRequest(url: CecitelConfig.apiURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(CecitelConfig.apiToken)", forHTTPHeaderField: "Authorization")
         request.httpBody = body
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 35
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let (data, response) = try await session.data(for: request)
         let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let description = json["description"] as? String {
@@ -1104,6 +1299,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.wifiHeartbeatCounter = 1
             self.lastWifiDisableSentAt = nil
             self.wifiDeadline = nil
+            self.hasPromptedReturnToForeground = false
             self.cancelCaptureTasks()
             self.wifiTimeoutTask?.cancel()
             self.wifiTimeoutTask = nil
@@ -1120,6 +1316,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.wifiTimeoutTask?.cancel()
             self.wifiTimeoutTask = nil
             self.wifiDeadline = nil
+            self.hasPromptedReturnToForeground = false
             self.resetBatteryState()
             self.resetDeleteState(logIfCancelled: true)
             self.resetTxState()
