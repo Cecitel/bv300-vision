@@ -811,7 +811,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
         } else if model == 1 && feature == 9 {
             let fields = parseProtobufVarints(payload)
-            let activeFields = fields.filter { $0.value != 0 }.sorted { $0.key < $0.key }
+            let activeFields = fields.filter { $0.value != 0 }.sorted { $0.key < $1.key }
             let wasBusy = isGlassesBusy
             isGlassesBusy = !activeFields.isEmpty
             if activeFields.isEmpty {
@@ -1402,7 +1402,7 @@ struct ContentView: View {
             }
         }
         .padding()
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 coordinator.checkWifiTimeoutIfNeeded()
                 coordinator.refreshBatteryIfStale()
