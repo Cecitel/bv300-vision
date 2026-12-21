@@ -1,4 +1,4 @@
-name: Compiler BV300Vision IPA
+name: Compiler xVision IPA
 
 on:
   push:
@@ -21,25 +21,26 @@ jobs:
       - name: Compiler l'application sans signature Apple
         run: |
           xcodebuild \
-            -project BV300Vision.xcodeproj \
-            -scheme BV300Vision \
+            -project xVision.xcodeproj \
+            -scheme xVision \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
             DEVELOPMENT_TEAM="" \
             build
 
       - name: Empaqueter en fichier .ipa
         run: |
           mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/BV300Vision.app Payload/
-          zip -r BV300Vision.ipa Payload
+          cp -r build/Build/Products/Release-iphoneos/xVision.app Payload/
+          zip -r xVision.ipa Payload
 
-      - name: Publier BV300Vision.ipa
+      - name: Publier xVision.ipa
         uses: actions/upload-artifact@v7
         with:
-          name: BV300Vision-ipa
-          path: BV300Vision.ipa
+          name: xVision-ipa
+          path: xVision.ipa
