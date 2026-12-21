@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>fr</string>
     <key>CFBundleDisplayName</key>
-    <string>Cécitel Vision</string>
+    <string>xVision</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -37,6 +37,8 @@
     <string>Connexion Bluetooth aux lunettes Blackview BV300 pour prendre une photo et lire sa description vocale.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Accès au réseau Wi-Fi local des lunettes Blackview BV300 pour télécharger les photos haute résolution.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Permet de vérifier la connexion au réseau Wi-Fi des lunettes Blackview BV300 pendant le transfert automatique.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
