@@ -1742,7 +1742,7 @@ struct ContentView: View {
                     let details = [
                         coordinator.formattedBatteryVoltage,
                         coordinator.batteryUpdateLabel.map { "Mis à jour à \($0)" }
-                    ].compactMap { $0 }.joined(separator: " • ")
+                    ].compactMap { $0 }.joined(separator: " • "
                     if !details.isEmpty {
                         Text(details)
                             .font(.caption)
