@@ -83,6 +83,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var hasAnnouncedCriticalBattery: Bool = false
 
     private var isGlassesBusy: Bool = false
+    private var lastActiveStatusFields: [Int] = []
     private var awaitingCaptureCompletion: Bool = false
     private var sawCaptureActivity: Bool = false
     private var sawFileCountIncrement: Bool = false
@@ -98,12 +99,18 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var awaitingDeleteCompletion: Bool = false
     private var sawDeleteActivity: Bool = false
     private var hasAnnouncedDeleteError: Bool = false
+    private var deleteAckReceived: Bool = false
+    private var deleteSawStorageActivity: Bool = false
+    private var sawDeleteNonStorageOnly: Bool = false
+    private var deleteCommandSentAt: Date? = nil
+    private var deleteBatchPaused: Bool = false
 
     private var batteryFallbackTask: Task<Void, Never>?
     private var captureFallbackTask: Task<Void, Never>?
     private var wifiScheduleTask: Task<Void, Never>?
     private var wifiTimeoutTask: Task<Void, Never>?
     private var deleteFallbackTask: Task<Void, Never>?
+    private var deleteNextDelayTask: Task<Void, Never>?
     private var deleteCompletionFallbackTask: Task<Void, Never>?
 
     private var txQueue: [(data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic)] = []
@@ -266,6 +273,8 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private func resetDeleteState(logIfCancelled: Bool) {
         deleteFallbackTask?.cancel()
         deleteFallbackTask = nil
+        deleteNextDelayTask?.cancel()
+        deleteNextDelayTask = nil
         deleteCompletionFallbackTask?.cancel()
         deleteCompletionFallbackTask = nil
         if logIfCancelled && (!pendingDeleteQueue.isEmpty || lastDeletedFileName != nil) {
@@ -277,6 +286,11 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         awaitingDeleteCompletion = false
         sawDeleteActivity = false
         hasAnnouncedDeleteError = false
+        deleteAckReceived = false
+        deleteSawStorageActivity = false
+        sawDeleteNonStorageOnly = false
+        deleteCommandSentAt = nil
+        deleteBatchPaused = false
     }
 
     private func scheduleWifiTransfer(afterNanoseconds delay: UInt64, reason: String) {
@@ -303,12 +317,33 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             self.deleteFallbackTask = nil
-            guard !self.pendingDeleteQueue.isEmpty else { return }
+            guard !self.pendingDeleteQueue.isEmpty,
+                  !self.deleteBatchPaused,
+                  !self.awaitingDeleteCompletion else { return }
             if self.isGlassesBusy {
                 self.appendLog("Suppression différée : lunettes encore occupées")
                 return
             }
             self.flushPendingDeleteIfReady(reason: "fallback 4s", allowOverrideWifiStop: true)
+        }
+    }
+
+    private func scheduleNextDelete(afterNanoseconds delay: UInt64, reason: String) {
+        deleteNextDelayTask?.cancel()
+        appendLog("Suppression suivante planifiée (\(reason), \(delay / 1_000_000)ms)")
+        deleteNextDelayTask = Task {
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            self.deleteNextDelayTask = nil
+            guard !self.deleteBatchPaused,
+                  !self.pendingDeleteQueue.isEmpty,
+                  !self.wifiTransferRequested,
+                  !self.awaitingCaptureCompletion else { return }
+            if self.isGlassesBusy {
+                self.appendLog("Suppression suivante différée : lunettes encore occupées")
+                return
+            }
+            self.flushPendingDeleteIfReady(reason: reason)
         }
     }
 
@@ -318,15 +353,23 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled else { return }
             self.deleteCompletionFallbackTask = nil
-            guard self.awaitingDeleteCompletion, self.lastDeletedFileName == nil else { return }
+            guard self.awaitingDeleteCompletion else { return }
+            let unconfirmed = self.lastDeletedFileName ?? "?"
+            let ackWasReceived = self.deleteAckReceived
+            let saw7 = self.deleteSawStorageActivity
+            let activeSummary = self.lastActiveStatusFields.map { String($0) }.joined(separator: ",")
+            if let fileToRestore = self.lastDeletedFileName, !self.pendingDeleteQueue.contains(fileToRestore) {
+                self.pendingDeleteQueue.insert(fileToRestore, at: 0)
+            }
+            self.lastDeletedFileName = nil
             self.awaitingDeleteCompletion = false
             self.sawDeleteActivity = false
-            guard !self.wifiTransferRequested, !self.awaitingCaptureCompletion else { return }
-            if !self.pendingDeleteQueue.isEmpty {
-                self.flushPendingDeleteIfReady(reason: "fallback fin suppression")
-            } else {
-                self.requestFileCountRefresh(reason: "fallback après suppression")
-            }
+            self.deleteAckReceived = false
+            self.deleteSawStorageActivity = false
+            self.sawDeleteNonStorageOnly = false
+            self.deleteCommandSentAt = nil
+            self.deleteBatchPaused = true
+            self.appendLog("Watchdog suppression : \(unconfirmed) non confirmée (ack=\(ackWasReceived), 7=1=\(saw7), actifs=[\(activeSummary)]) — lot suspendu, reste en file : \(self.pendingDeleteQueue.count)")
         }
     }
 
@@ -368,6 +411,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
               !wifiTransferRequested,
               !awaitingCaptureCompletion,
               !awaitingDeleteCompletion,
+              deleteNextDelayTask == nil,
               !isProcessing,
               let peripheral = glassesPeripheral,
               peripheral.state == .connected,
@@ -403,11 +447,19 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         batteryFallbackTask = nil
         deleteFallbackTask?.cancel()
         deleteFallbackTask = nil
+        deleteNextDelayTask?.cancel()
+        deleteNextDelayTask = nil
         deleteCompletionFallbackTask?.cancel()
         deleteCompletionFallbackTask = nil
+        lastDeletedFileName = nil
         awaitingDeleteCompletion = false
         sawDeleteActivity = false
         hasAnnouncedDeleteError = false
+        deleteAckReceived = false
+        deleteSawStorageActivity = false
+        sawDeleteNonStorageOnly = false
+        deleteCommandSentAt = nil
+        deleteBatchPaused = false
         cancelCaptureTasks()
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = nil
@@ -453,10 +505,18 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             appendLog("Demande Wi-Fi ignorée (req=\(wifiTransferRequested) proc=\(isProcessing) busy=\(isGlassesBusy))")
             return
         }
+        deleteNextDelayTask?.cancel()
+        deleteNextDelayTask = nil
         deleteCompletionFallbackTask?.cancel()
         deleteCompletionFallbackTask = nil
+        lastDeletedFileName = nil
         awaitingDeleteCompletion = false
         sawDeleteActivity = false
+        deleteAckReceived = false
+        deleteSawStorageActivity = false
+        sawDeleteNonStorageOnly = false
+        deleteCommandSentAt = nil
+        deleteBatchPaused = false
         cancelCaptureTasks()
         awaitingCaptureCompletion = false
         wifiTransferRequested = true
@@ -548,6 +608,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         guard !pendingDeleteQueue.isEmpty,
               lastDeletedFileName == nil,
               !awaitingDeleteCompletion,
+              !deleteBatchPaused,
               !isGlassesBusy,
               !wifiTransferRequested,
               !awaitingCaptureCompletion,
@@ -563,10 +624,19 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
         deleteFallbackTask?.cancel()
         deleteFallbackTask = nil
+        deleteNextDelayTask?.cancel()
+        deleteNextDelayTask = nil
         let target = pendingDeleteQueue.removeFirst()
         lastDeletedFileName = target
+        awaitingDeleteCompletion = true
+        sawDeleteActivity = false
+        deleteAckReceived = false
+        deleteSawStorageActivity = false
+        sawDeleteNonStorageOnly = false
+        deleteCommandSentAt = Date()
         appendLog("Suppression photo demandée (\(reason)) : \(target)")
         deleteRemoteMediaFile(target, peripheral: peripheral, characteristic: writeChar)
+        scheduleDeleteCompletionFallback(afterNanoseconds: 5_000_000_000)
     }
 
     private func deleteRemoteMediaFile(_ fileName: String, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
@@ -819,12 +889,17 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             if payload.isEmpty {
                 appendLog("ACK OK pour \(cmdLabel)")
                 if cmd?.model == 4 && cmd?.feature == 3 {
+                    guard awaitingDeleteCompletion else {
+                        appendLog("ACK OK tardif ignoré pour (4,3)")
+                        return
+                    }
                     let deleted = lastDeletedFileName ?? "?"
-                    lastDeletedFileName = nil
-                    appendLog("Photo supprimée (ACK OK) : \(deleted), reste en file : \(pendingDeleteQueue.count)")
-                    awaitingDeleteCompletion = true
-                    sawDeleteActivity = false
-                    scheduleDeleteCompletionFallback(afterNanoseconds: 2_500_000_000)
+                    let ackMsText = deleteCommandSentAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms" } ?? "?"
+                    deleteAckReceived = true
+                    appendLog("ACK suppression OK (\(ackMsText)) : \(deleted) — attente RunningStatus")
+                    if !deleteSawStorageActivity {
+                        scheduleDeleteCompletionFallback(afterNanoseconds: 3_500_000_000)
+                    }
                 }
             } else if payload.count == 4 {
                 let code = UInt32(payload[0])
@@ -844,19 +919,27 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     lastDescription = msg
                     SpeechManager.shared.speak(msg)
                 } else if cmd?.model == 4 && cmd?.feature == 3 {
+                    guard awaitingDeleteCompletion else {
+                        appendLog("ACK ERR tardif code=\(code) ignoré pour (4,3)")
+                        return
+                    }
                     let failedFile = lastDeletedFileName ?? "?"
                     lastDeletedFileName = nil
                     deleteCompletionFallbackTask?.cancel()
                     deleteCompletionFallbackTask = nil
                     awaitingDeleteCompletion = false
                     sawDeleteActivity = false
+                    deleteAckReceived = false
+                    deleteSawStorageActivity = false
+                    sawDeleteNonStorageOnly = false
+                    deleteCommandSentAt = nil
                     appendLog("Échec suppression photo (\(failedFile)) code=\(code)")
                     if !hasAnnouncedDeleteError {
                         hasAnnouncedDeleteError = true
                         SpeechManager.shared.speak("Attention, au moins une photo n'a pas pu être effacée des lunettes.", interrupt: false)
                     }
                     if !pendingDeleteQueue.isEmpty {
-                        flushPendingDeleteIfReady(reason: "suite après erreur")
+                        scheduleNextDelete(afterNanoseconds: 1_500_000_000, reason: "suite après erreur")
                     } else {
                         requestFileCountRefresh(reason: "après erreur suppression")
                     }
@@ -917,6 +1000,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             let activeFields = fields.filter { $0.value != 0 }.sorted { $0.key < $1.key }
             let wasBusy = isGlassesBusy
             isGlassesBusy = !activeFields.isEmpty
+            lastActiveStatusFields = activeFields.map { $0.key }
             if activeFields.isEmpty {
                 appendLog("RunningStatus: idle")
             } else {
@@ -929,7 +1013,20 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 }
                 if awaitingDeleteCompletion {
                     sawDeleteActivity = true
-                    scheduleDeleteCompletionFallback(afterNanoseconds: 6_000_000_000)
+                    let hasStorageActivity = (fields[7] ?? 0) != 0
+                    if hasStorageActivity {
+                        deleteSawStorageActivity = true
+                        scheduleDeleteCompletionFallback(afterNanoseconds: 6_000_000_000)
+                    } else if !deleteSawStorageActivity && !sawDeleteNonStorageOnly {
+                        sawDeleteNonStorageOnly = true
+                        let summary = activeFields.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+                        appendLog("Suppression : activité sans 7=1 (actifs=[\(summary)])")
+                        scheduleDeleteCompletionFallback(afterNanoseconds: 4_000_000_000)
+                    }
+                } else if deleteNextDelayTask != nil {
+                    deleteNextDelayTask?.cancel()
+                    deleteNextDelayTask = nil
+                    appendLog("Planification suppression annulée : lunettes actives")
                 }
                 if wifiScheduleTask != nil {
                     wifiScheduleTask?.cancel()
@@ -943,17 +1040,42 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     } else if wasBusy {
                         scheduleWifiTransfer(afterNanoseconds: 1_000_000_000, reason: "idle après capture")
                     }
-                } else if awaitingDeleteCompletion && sawDeleteActivity && !wifiTransferRequested && !awaitingCaptureCompletion {
-                    awaitingDeleteCompletion = false
-                    sawDeleteActivity = false
-                    deleteCompletionFallbackTask?.cancel()
-                    deleteCompletionFallbackTask = nil
-                    if !pendingDeleteQueue.isEmpty {
-                        flushPendingDeleteIfReady(reason: "suite après idle suppression")
-                    } else {
-                        requestFileCountRefresh(reason: "après suppression complète")
+                } else if awaitingDeleteCompletion && !wifiTransferRequested && !awaitingCaptureCompletion {
+                    let completedFile = lastDeletedFileName ?? "?"
+                    let confirmed = deleteAckReceived && deleteSawStorageActivity
+                    if confirmed {
+                        deleteCompletionFallbackTask?.cancel()
+                        deleteCompletionFallbackTask = nil
+                        lastDeletedFileName = nil
+                        awaitingDeleteCompletion = false
+                        sawDeleteActivity = false
+                        deleteAckReceived = false
+                        deleteSawStorageActivity = false
+                        sawDeleteNonStorageOnly = false
+                        deleteCommandSentAt = nil
+                        appendLog("Photo supprimée (confirmée 7=1 puis idle) : \(completedFile), reste en file : \(pendingDeleteQueue.count)")
+                        if !pendingDeleteQueue.isEmpty {
+                            scheduleNextDelete(afterNanoseconds: 1_500_000_000, reason: "suite après idle suppression")
+                        } else {
+                            requestFileCountRefresh(reason: "après suppression complète")
+                        }
+                    } else if sawDeleteActivity {
+                        deleteCompletionFallbackTask?.cancel()
+                        deleteCompletionFallbackTask = nil
+                        if let fileToRestore = lastDeletedFileName, !pendingDeleteQueue.contains(fileToRestore) {
+                            pendingDeleteQueue.insert(fileToRestore, at: 0)
+                        }
+                        lastDeletedFileName = nil
+                        awaitingDeleteCompletion = false
+                        sawDeleteActivity = false
+                        deleteAckReceived = false
+                        deleteSawStorageActivity = false
+                        sawDeleteNonStorageOnly = false
+                        deleteCommandSentAt = nil
+                        deleteBatchPaused = true
+                        appendLog("Suppression non confirmée (idle sans 7=1) : \(completedFile) — lot suspendu, reste en file : \(pendingDeleteQueue.count)")
                     }
-                } else if !pendingDeleteQueue.isEmpty && !awaitingDeleteCompletion && !wifiTransferRequested && !awaitingCaptureCompletion {
+                } else if !pendingDeleteQueue.isEmpty && !awaitingDeleteCompletion && !deleteBatchPaused && deleteNextDelayTask == nil && !wifiTransferRequested && !awaitingCaptureCompletion {
                     flushPendingDeleteIfReady(reason: "idle après 4,2")
                 }
             }
@@ -1115,14 +1237,26 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 return
             }
             var filesToDelete: [String] = [targetFile]
-            for file in jpgFiles where file != targetFile {
+            for file in jpgFiles where file != targetFile && !filesToDelete.contains(file) {
                 filesToDelete.append(file)
             }
+            deleteFallbackTask?.cancel()
+            deleteFallbackTask = nil
+            deleteNextDelayTask?.cancel()
+            deleteNextDelayTask = nil
+            deleteCompletionFallbackTask?.cancel()
+            deleteCompletionFallbackTask = nil
+            lastDeletedFileName = nil
+            awaitingDeleteCompletion = false
+            sawDeleteActivity = false
+            deleteAckReceived = false
+            deleteSawStorageActivity = false
+            sawDeleteNonStorageOnly = false
+            deleteCommandSentAt = nil
+            deleteBatchPaused = false
             hasAnnouncedDeleteError = false
-            for file in filesToDelete where !pendingDeleteQueue.contains(file) {
-                pendingDeleteQueue.append(file)
-            }
-            appendLog("File de suppression préparée : \(pendingDeleteQueue.count) photo(s)")
+            pendingDeleteQueue = filesToDelete
+            appendLog("File de suppression reconstruite : \(pendingDeleteQueue.count) photo(s) (cible prioritaire : \(targetFile))")
             disableGlassesWifi()
             scheduleDeleteFallback()
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -1358,6 +1492,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.resetBatteryState()
             self.resetDeleteState(logIfCancelled: false)
             self.isGlassesBusy = false
+            self.lastActiveStatusFields.removeAll()
             self.awaitingCaptureCompletion = false
             self.sawCaptureActivity = false
             self.sawFileCountIncrement = false
@@ -1395,6 +1530,7 @@ final class CecitelCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.fe10IsNotifying = false
             self.initialQuerySent = false
             self.isGlassesBusy = false
+            self.lastActiveStatusFields.removeAll()
             self.awaitingCaptureCompletion = false
             self.sawCaptureActivity = false
             self.sawFileCountIncrement = false
