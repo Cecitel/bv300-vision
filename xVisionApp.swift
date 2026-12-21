@@ -62,14 +62,14 @@ enum ObservationMode: String, Sendable {
     }
 }
 
-private func pathInterfaceLabel(_ path: NWPath) -> String {
+private func pathInterfaceLabel(_ path: Network.NWPath) -> String {
     if path.usesInterfaceType(.wifi) { return "wifi" }
     if path.usesInterfaceType(.cellular) { return "cellular" }
     if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
     return "autre"
 }
 
-private func isInternetPathReady(_ path: NWPath, avoidingGateway: String?) -> Bool {
+private func isInternetPathReady(_ path: Network.NWPath, avoidingGateway: String?) -> Bool {
     guard path.status == .satisfied else { return false }
     if let gwToAvoid = avoidingGateway, !gwToAvoid.isEmpty {
         let stillOnGlassesGateway = path.gateways.contains { endpoint in
