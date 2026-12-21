@@ -4,6 +4,7 @@ import AVFoundation
 import AppIntents
 import UIKit
 import NetworkExtension
+import Network
 
 enum XVisionConfig {
     static let apiURL = URL(string: "https://www.cecitel.fr/xVision.php")!
@@ -16,6 +17,157 @@ enum XVisionConfig {
     static let moYoungMagic: [UInt8] = [0x4D, 0x59]
     static let takePhotoModel: UInt8 = 2
     static let takePhotoFeature: UInt8 = 0
+}
+
+enum ObservationMode: String, Sendable {
+    case standard
+    case ocr
+    case detail
+
+    var maxDimension: CGFloat {
+        switch self {
+        case .standard: return 1280
+        case .ocr: return 2048
+        case .detail: return 1920
+        }
+    }
+
+    var jpegQuality: CGFloat {
+        switch self {
+        case .standard: return 0.78
+        case .ocr: return 0.88
+        case .detail: return 0.85
+        }
+    }
+
+    var captureAnnouncement: String {
+        switch self {
+        case .standard: return "Prise de photo avec les lunettes."
+        case .ocr: return "Prise de photo pour lecture du texte."
+        case .detail: return "Prise de photo détaillée."
+        }
+    }
+
+    func analysisAnnouncement(photoNumber: Int) -> String {
+        switch self {
+        case .standard:
+            return photoNumber > 0
+                ? "Analyse de la photo HD numéro \(photoNumber) en cours."
+                : "Analyse de la photo HD en cours."
+        case .ocr:
+            return "Lecture du texte en cours."
+        case .detail:
+            return "Analyse détaillée en cours."
+        }
+    }
+}
+
+private func pathInterfaceLabel(_ path: NWPath) -> String {
+    if path.usesInterfaceType(.wifi) { return "wifi" }
+    if path.usesInterfaceType(.cellular) { return "cellular" }
+    if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
+    return "autre"
+}
+
+private func isInternetPathReady(_ path: NWPath, avoidingGateway: String?) -> Bool {
+    guard path.status == .satisfied else { return false }
+    if let gwToAvoid = avoidingGateway, !gwToAvoid.isEmpty {
+        let stillOnGlassesGateway = path.gateways.contains { endpoint in
+            switch endpoint {
+            case .hostPort(let host, _):
+                let desc = "\(host)"
+                return desc == gwToAvoid || desc.hasPrefix(gwToAvoid + "%")
+            default:
+                return false
+            }
+        }
+        if stillOnGlassesGateway {
+            return false
+        }
+    }
+    return true
+}
+
+private func resizeAndCompressData(_ data: Data, maxDimension: CGFloat, quality: CGFloat) -> Data? {
+    guard let image = UIImage(data: data) else { return nil }
+    let size = image.size
+    let largest = max(size.width, size.height)
+    guard largest > 0 else { return nil }
+    let ratio = min(maxDimension / largest, 1.0)
+    let targetSize = CGSize(width: size.width * ratio, height: size.height * ratio)
+    let renderer = UIGraphicsImageRenderer(size: targetSize)
+    let resized = renderer.image { _ in
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+    }
+    return resized.jpegData(compressionQuality: quality)
+}
+
+private final class PathWaitBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let monitor: NWPathMonitor
+    private let continuation: CheckedContinuation<(ready: Bool, interfaceLabel: String), Never>
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    init(monitor: NWPathMonitor, continuation: CheckedContinuation<(ready: Bool, interfaceLabel: String), Never>) {
+        self.monitor = monitor
+        self.continuation = continuation
+    }
+
+    func start(on queue: DispatchQueue, maxDuration: TimeInterval) {
+        lock.lock()
+        guard !resumed else {
+            lock.unlock()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.finish(ready: false, interfaceLabel: "timeout")
+        }
+        timeoutWorkItem = item
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + maxDuration, execute: item)
+        monitor.start(queue: queue)
+    }
+
+    func finish(ready: Bool, interfaceLabel: String) {
+        lock.lock()
+        guard !resumed else {
+            lock.unlock()
+            return
+        }
+        resumed = true
+        let item = timeoutWorkItem
+        timeoutWorkItem = nil
+        lock.unlock()
+        item?.cancel()
+        monitor.cancel()
+        continuation.resume(returning: (ready, interfaceLabel))
+    }
+}
+
+private final class PathWaitHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var box: PathWaitBox?
+    private var cancelled = false
+
+    func attach(_ box: PathWaitBox) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled {
+            return false
+        }
+        self.box = box
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = box
+        box = nil
+        lock.unlock()
+        current?.finish(ready: false, interfaceLabel: "annulé")
+    }
 }
 
 @MainActor
@@ -204,22 +356,30 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     private var purgeOnlyMode: Bool = false
     private var pendingObservationAfterPurge: Bool = false
+    private var pendingObservationMode: ObservationMode = .standard
+    private var activeCaptureMode: ObservationMode = .standard
+    private var lastCapturedImageData: Data? = nil
     private var isPurgingFiles: Bool = false
     private var pendingDeleteQueue: [String] = []
     private var currentDeletingFile: String? = nil
     private var deleteAckReceived: Bool = false
     private var deleteCommandSentAt: Date? = nil
+    private var deletePushCount: Int? = nil
     private var hasAnnouncedDeleteError: Bool = false
 
     private var fileCountWaiter: (id: UUID, continuation: CheckedContinuation<Int?, Never>)? = nil
+    private var deletePushWaiter: (id: UUID, continuation: CheckedContinuation<Int?, Never>)? = nil
     private var deleteAckWaiter: (id: UUID, continuation: CheckedContinuation<DeleteAckOutcome, Never>)? = nil
     private var idleWaiter: (id: UUID, continuation: CheckedContinuation<Void, Never>)? = nil
+    private var batteryWaiter: (id: UUID, continuation: CheckedContinuation<Int?, Never>)? = nil
 
     private var batteryFallbackTask: Task<Void, Never>?
     private var captureFallbackTask: Task<Void, Never>?
     private var wifiScheduleTask: Task<Void, Never>?
     private var wifiTimeoutTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
+    private var currentSessionID: UUID? = nil
+    private var preCaptureTask: Task<Void, Never>?
     private var pendingCaptureTask: Task<Void, Never>?
 
     private var txQueue: [(data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic)] = []
@@ -358,13 +518,22 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     }
 
     private func cancelCaptureTasks() {
+        preCaptureTask?.cancel()
+        preCaptureTask = nil
         captureFallbackTask?.cancel()
         captureFallbackTask = nil
         wifiScheduleTask?.cancel()
         wifiScheduleTask = nil
     }
 
+    private func resolveBatteryWaiter(_ value: Int?) {
+        guard let waiter = batteryWaiter else { return }
+        batteryWaiter = nil
+        waiter.continuation.resume(returning: value)
+    }
+
     private func resetBatteryState() {
+        resolveBatteryWaiter(nil)
         batteryFallbackTask?.cancel()
         batteryFallbackTask = nil
         hasRequestedInitialBattery = false
@@ -385,6 +554,12 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         waiter.continuation.resume(returning: value)
     }
 
+    private func resolveDeletePushWaiter(_ value: Int?) {
+        guard let waiter = deletePushWaiter else { return }
+        deletePushWaiter = nil
+        waiter.continuation.resume(returning: value)
+    }
+
     private func resolveDeleteAckWaiter(_ outcome: DeleteAckOutcome) {
         guard let waiter = deleteAckWaiter else { return }
         deleteAckWaiter = nil
@@ -399,6 +574,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     private func resetDeleteState(logIfCancelled: Bool) {
         resolveFileCountWaiter(nil)
+        resolveDeletePushWaiter(nil)
         resolveDeleteAckWaiter(.disconnected)
         resolveIdleWaiter()
         if logIfCancelled && (!pendingDeleteQueue.isEmpty || currentDeletingFile != nil) {
@@ -409,10 +585,39 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         currentDeletingFile = nil
         deleteAckReceived = false
         deleteCommandSentAt = nil
+        deletePushCount = nil
         hasAnnouncedDeleteError = false
         isPurgingFiles = false
         purgeOnlyMode = false
         pendingObservationAfterPurge = false
+        pendingObservationMode = .standard
+        activeCaptureMode = .standard
+    }
+
+    private func requestBatteryAndWait(
+        peripheral: CBPeripheral,
+        writeChar: CBCharacteristic,
+        timeoutNanoseconds: UInt64
+    ) async -> Int? {
+        resolveBatteryWaiter(nil)
+        let token = UUID()
+        batteryFallbackTask?.cancel()
+        batteryFallbackTask = nil
+        hasRequestedInitialBattery = true
+        appendLog("Demande batterie (1,1) : commande vocale")
+        return await withCheckedContinuation { continuation in
+            self.batteryWaiter = (id: token, continuation: continuation)
+            let batteryPacket = self.buildMoYoungPacket(model: 1, feature: 1, payload: [])
+            self.writeToGlasses(batteryPacket, peripheral: peripheral, characteristic: writeChar)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                if self.batteryWaiter?.id == token {
+                    self.batteryWaiter = nil
+                    self.appendLog("Timeout batterie (1,1)")
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 
     private func queryFileCountAndWait(reason: String, timeoutNanoseconds: UInt64) async -> Int? {
@@ -431,6 +636,24 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 if self.fileCountWaiter?.id == token {
                     self.fileCountWaiter = nil
                     self.appendLog("Timeout FileCount (1,4) : \(reason)")
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private func waitForDeleteFileCountPush(timeoutNanoseconds: UInt64) async -> Int? {
+        if let pushed = deletePushCount {
+            return pushed
+        }
+        resolveDeletePushWaiter(nil)
+        let token = UUID()
+        return await withCheckedContinuation { continuation in
+            self.deletePushWaiter = (id: token, continuation: continuation)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                if self.deletePushWaiter?.id == token {
+                    self.deletePushWaiter = nil
                     continuation.resume(returning: nil)
                 }
             }
@@ -481,6 +704,31 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         try? await Task.sleep(nanoseconds: 700_000_000)
         guard isGlassesBusy else { return }
         await waitForIdle(maxNanoseconds: maxNanoseconds)
+    }
+
+    private func waitForInternetRoute(avoidingGateway: String?, maxDuration: TimeInterval) async -> (ready: Bool, elapsed: TimeInterval, interfaceLabel: String) {
+        let start = Date()
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "fr.cecitel.xvision.netmon")
+        let holder = PathWaitHolder()
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let box = PathWaitBox(monitor: monitor, continuation: continuation)
+                if !holder.attach(box) {
+                    box.finish(ready: false, interfaceLabel: "annulé")
+                    return
+                }
+                monitor.pathUpdateHandler = { path in
+                    if isInternetPathReady(path, avoidingGateway: avoidingGateway) {
+                        box.finish(ready: true, interfaceLabel: pathInterfaceLabel(path))
+                    }
+                }
+                box.start(on: queue, maxDuration: maxDuration)
+            }
+        } onCancel: {
+            holder.cancel()
+        }
+        return (outcome.ready, Date().timeIntervalSince(start), outcome.interfaceLabel)
     }
 
     private func scheduleWifiTransfer(afterNanoseconds delay: UInt64, reason: String) {
@@ -548,13 +796,153 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         requestBatteryInfo(reason: "retour au premier plan")
     }
 
-    func triggerAutomaticObservation() {
+    func batteryStatusMessage() async -> String {
+        guard glassesPeripheral?.state == .connected else {
+            return "Les lunettes BV300 ne sont pas connectées."
+        }
+        let wasStale = lastBatteryUpdate.map { Date().timeIntervalSince($0) > 30 } ?? true
+        if (batteryLevel == nil || wasStale) &&
+            !isGlassesBusy &&
+            !wifiTransferRequested &&
+            !awaitingCaptureCompletion &&
+            !isPurgingFiles &&
+            !isProcessing,
+           let peripheral = glassesPeripheral,
+           let writeChar = writeCharacteristic {
+            _ = await requestBatteryAndWait(
+                peripheral: peripheral,
+                writeChar: writeChar,
+                timeoutNanoseconds: 1_500_000_000
+            )
+        }
+        guard let level = batteryLevel else {
+            return "Autonomie des lunettes indisponible pour le moment."
+        }
+        var parts: [String] = ["Batterie des lunettes à \(level) pour cent"]
+        if batteryChargeFull == true {
+            parts.append("charge complète")
+        } else if batteryCharging == true {
+            parts.append("en charge")
+        }
+        let isStillStale = lastBatteryUpdate.map { Date().timeIntervalSince($0) > 30 } ?? false
+        let suffix = isStillStale ? " (dernière mesure connue)." : "."
+        return parts.joined(separator: ", ") + suffix
+    }
+
+    func cancelCurrentOperation() -> String {
+        let hasActiveWork = activeSessionTask != nil
+            || preCaptureTask != nil
+            || pendingCaptureTask != nil
+            || wifiScheduleTask != nil
+            || captureFallbackTask != nil
+            || wifiTimeoutTask != nil
+            || wifiTransferRequested
+            || awaitingCaptureCompletion
+            || isProcessing
+            || isPurgingFiles
+        guard hasActiveWork else {
+            return "Aucune opération en cours."
+        }
+        let shouldStopWifi = wifiTransferRequested
+        currentSessionID = nil
+        activeSessionTask?.cancel()
+        activeSessionTask = nil
+        pendingCaptureTask?.cancel()
+        pendingCaptureTask = nil
+        cancelCaptureTasks()
+        wifiTimeoutTask?.cancel()
+        wifiTimeoutTask = nil
+        wifiDeadline = nil
+        hasPromptedReturnToForeground = false
+        resolveFileCountWaiter(nil)
+        resolveDeletePushWaiter(nil)
+        resolveDeleteAckWaiter(.timeout)
+        resolveIdleWaiter()
+        pendingObservationAfterPurge = false
+        pendingObservationMode = .standard
+        purgeOnlyMode = false
+        awaitingCaptureCompletion = false
+        sawCaptureActivity = false
+        sawFileCountIncrement = false
+        currentDeletingFile = nil
+        deleteAckReceived = false
+        deleteCommandSentAt = nil
+        deletePushCount = nil
+        pendingDeleteQueue.removeAll()
+        isPurgingFiles = false
+        isProcessing = false
+        if shouldStopWifi {
+            disableGlassesWifi()
+        } else {
+            wifiSwitcher.restorePreviousNetwork()
+        }
+        let msg = "Opération annulée."
+        appendLog("Opération annulée par l'utilisateur")
+        lastDescription = msg
+        return msg
+    }
+
+    func reanalyzeLastPhoto(mode: ObservationMode) {
+        guard !isProcessing, !isPurgingFiles else {
+            appendLog("Ré-analyse ignorée : opération en cours (proc=\(isProcessing) purge=\(isPurgingFiles))")
+            SpeechManager.shared.speak("Une opération est déjà en cours.")
+            return
+        }
+        if awaitingCaptureCompletion || wifiTransferRequested || pendingCaptureTask != nil || preCaptureTask != nil {
+            appendLog("Ré-analyse ignorée : observation ou transfert Wi-Fi déjà en cours")
+            SpeechManager.shared.speak("Une observation est déjà en cours.")
+            return
+        }
+        guard let imageData = lastCapturedImageData else {
+            let msg = "Aucune photo récente en mémoire. Dites observer avec xVision."
+            appendLog("Ré-analyse refusée : aucune photo en mémoire")
+            lastDescription = msg
+            SpeechManager.shared.speak(msg)
+            return
+        }
+        let sessionID = UUID()
+        currentSessionID = sessionID
+        isProcessing = true
+        let announcement = mode.analysisAnnouncement(photoNumber: 0)
+        lastDescription = announcement
+        SpeechManager.shared.speak(announcement)
+        appendLog("Ré-analyse dernière photo mode=\(mode.rawValue) (\(imageData.count)o)")
+        activeSessionTask?.cancel()
+        activeSessionTask = Task {
+            let compressTask = Task.detached(priority: .userInitiated) {
+                resizeAndCompressData(imageData, maxDimension: mode.maxDimension, quality: mode.jpegQuality)
+            }
+            defer {
+                compressTask.cancel()
+                if self.currentSessionID == sessionID {
+                    self.isProcessing = false
+                    self.activeSessionTask = nil
+                    self.currentSessionID = nil
+                }
+            }
+            guard let jpegData = await compressTask.value else {
+                guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
+                let msg = "Erreur de préparation de l'image."
+                self.lastDescription = msg
+                SpeechManager.shared.speak(msg)
+                return
+            }
+            guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
+            _ = await self.analyzeCompressedImage(
+                jpegData: jpegData,
+                mode: mode,
+                avoidingGateway: nil
+            )
+        }
+    }
+
+    func triggerAutomaticObservation(mode: ObservationMode = .standard) {
         guard !isProcessing, !isPurgingFiles else {
             appendLog("OBS ignorée : opération en cours (proc=\(isProcessing) purge=\(isPurgingFiles))")
             SpeechManager.shared.speak("Une opération est déjà en cours.")
             return
         }
-        if awaitingCaptureCompletion || wifiTransferRequested || pendingCaptureTask != nil {
+        if awaitingCaptureCompletion || wifiTransferRequested || pendingCaptureTask != nil || preCaptureTask != nil {
             appendLog("OBS ignorée : observation ou transfert Wi-Fi déjà en cours")
             SpeechManager.shared.speak("Une observation est déjà en cours.")
             return
@@ -574,8 +962,16 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         }
         batteryFallbackTask?.cancel()
         batteryFallbackTask = nil
-        Task {
-            let liveCount = await self.queryFileCountAndWait(reason: "vérification pré-capture", timeoutNanoseconds: 2_500_000_000)
+        pendingObservationMode = mode
+        activeCaptureMode = mode
+        preCaptureTask?.cancel()
+        preCaptureTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    self.preCaptureTask = nil
+                }
+            }
+            let liveCount = await self.queryFileCountAndWait(reason: "vérification pré-capture (\(mode.rawValue))", timeoutNanoseconds: 2_500_000_000)
             guard !Task.isCancelled else { return }
             let verifiedCount: Int
             if let liveCount = liveCount {
@@ -596,25 +992,26 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 SpeechManager.shared.speak("Les lunettes BV300 ne sont pas connectées.")
                 return
             }
-            self.startObservationWithVerifiedCount(verifiedCount, peripheral: peripheral, writeChar: writeChar)
+            self.startObservationWithVerifiedCount(verifiedCount, mode: mode, peripheral: peripheral, writeChar: writeChar)
         }
     }
 
-    private func startObservationWithVerifiedCount(_ count: Int, peripheral: CBPeripheral, writeChar: CBCharacteristic) {
+    private func startObservationWithVerifiedCount(_ count: Int, mode: ObservationMode, peripheral: CBPeripheral, writeChar: CBCharacteristic) {
         if count > 0 {
             pendingObservationAfterPurge = true
+            pendingObservationMode = mode
             let label = count == 1 ? "la photo existante" : "les \(count) photos existantes"
             let msg = "Suppression de \(label) avant la prise de vue."
-            appendLog("OBS différée : \(count) photo(s) présente(s) -> purge pré-capture obligatoire")
+            appendLog("OBS différée (mode=\(mode.rawValue)) : \(count) photo(s) présente(s) -> purge pré-capture obligatoire")
             lastDescription = msg
             SpeechManager.shared.speak(msg)
             requestGlassesWifiTransfer(forPurgeOnly: true)
             return
         }
-        sendTakePhotoCommand(peripheral: peripheral, writeChar: writeChar)
+        sendTakePhotoCommand(peripheral: peripheral, writeChar: writeChar, mode: mode)
     }
 
-    private func sendTakePhotoCommand(peripheral: CBPeripheral, writeChar: CBCharacteristic) {
+    private func sendTakePhotoCommand(peripheral: CBPeripheral, writeChar: CBCharacteristic, mode: ObservationMode) {
         cancelCaptureTasks()
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = nil
@@ -624,12 +1021,14 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         wifiHeartbeatCounter = 1
         purgeOnlyMode = false
         pendingObservationAfterPurge = false
+        activeCaptureMode = mode
+        pendingObservationMode = mode
         awaitingCaptureCompletion = true
         sawCaptureActivity = false
         sawFileCountIncrement = false
         captureBaseCount = photosHDCount
-        appendLog("OBS déclenchée (busy=\(isGlassesBusy), compteur=\(captureBaseCount))")
-        SpeechManager.shared.speak("Prise de photo avec les lunettes.")
+        appendLog("OBS déclenchée (mode=\(mode.rawValue), busy=\(isGlassesBusy), compteur=\(captureBaseCount))")
+        SpeechManager.shared.speak(mode.captureAnnouncement)
         let photoPacket = buildMoYoungPacket(
             model: XVisionConfig.takePhotoModel,
             feature: XVisionConfig.takePhotoFeature,
@@ -791,16 +1190,23 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
 
     private func runDeletePass(
         files: [String],
-        inWifiSyncMode: Bool
+        inWifiSyncMode: Bool,
+        knownInitialCount: Int? = nil
     ) async -> (deletedCount: Int, remaining: [String], latestCount: Int?) {
         var remaining: [String] = []
         var deletedCount = 0
         var consecutiveNoDecrement = 0
         let modeLabel = inWifiSyncMode ? "in-sync (avant 4,2)" : "post-4,2"
-        var latestCount: Int? = await queryFileCountAndWait(
-            reason: "début purge \(modeLabel)",
-            timeoutNanoseconds: 2_000_000_000
-        ) ?? photosHDCount
+        var latestCount: Int?
+        if inWifiSyncMode, let known = knownInitialCount, known == files.count {
+            latestCount = known
+            appendLog("Compteur initial purge réutilisé : \(known) (cohérent avec media.config)")
+        } else {
+            latestCount = await queryFileCountAndWait(
+                reason: "début purge \(modeLabel)",
+                timeoutNanoseconds: 2_000_000_000
+            ) ?? photosHDCount
+        }
         if let c = latestCount {
             photosHDCount = c
         }
@@ -821,6 +1227,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             currentDeletingFile = fileName
             deleteAckReceived = false
             deleteCommandSentAt = Date()
+            deletePushCount = nil
             appendLog("Suppression \(modeLabel) (\(idx + 1)/\(files.count)) : \(fileName) (avant=\(countBefore))")
             let ackOutcome = await sendDeleteAndWaitAck(
                 fileName: fileName,
@@ -828,22 +1235,68 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 characteristic: writeChar,
                 timeoutNanoseconds: 4_000_000_000
             )
+            if Task.isCancelled {
+                currentDeletingFile = nil
+                deleteAckReceived = false
+                deleteCommandSentAt = nil
+                deletePushCount = nil
+                remaining.append(contentsOf: files[idx...])
+                break
+            }
             switch ackOutcome {
             case .ok:
                 let ackMs = deleteCommandSentAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms" } ?? "?"
                 deleteAckReceived = true
                 appendLog("ACK suppression OK (\(ackMs)) : \(fileName)")
+                var countAfter: Int? = nil
+                var verifiedByPush = false
                 if inWifiSyncMode {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if let pushed = deletePushCount, pushed < countBefore {
+                        countAfter = pushed
+                        verifiedByPush = true
+                    } else if let pushed = await waitForDeleteFileCountPush(timeoutNanoseconds: 900_000_000), pushed < countBefore {
+                        countAfter = pushed
+                        verifiedByPush = true
+                    }
+                    guard !Task.isCancelled else {
+                        currentDeletingFile = nil
+                        deleteAckReceived = false
+                        deleteCommandSentAt = nil
+                        deletePushCount = nil
+                        remaining.append(contentsOf: files[idx...])
+                        return (deletedCount, remaining, latestCount)
+                    }
+                    if !verifiedByPush {
+                        countAfter = await queryFileCountAndWait(
+                            reason: "vérif suppression \(fileName)",
+                            timeoutNanoseconds: 2_500_000_000
+                        )
+                    }
                 } else {
                     await waitForDeleteIdleIfNeeded(maxNanoseconds: 8_000_000_000)
+                    guard !Task.isCancelled else {
+                        currentDeletingFile = nil
+                        deleteAckReceived = false
+                        deleteCommandSentAt = nil
+                        deletePushCount = nil
+                        remaining.append(contentsOf: files[idx...])
+                        return (deletedCount, remaining, latestCount)
+                    }
+                    countAfter = await queryFileCountAndWait(
+                        reason: "vérif suppression \(fileName)",
+                        timeoutNanoseconds: 2_500_000_000
+                    )
                 }
-                var countAfter = await queryFileCountAndWait(
-                    reason: "vérif suppression \(fileName)",
-                    timeoutNanoseconds: 2_500_000_000
-                )
-                if let c = countAfter, c >= countBefore {
-                    try? await Task.sleep(nanoseconds: 800_000_000)
+                if !verifiedByPush, let c = countAfter, c >= countBefore {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else {
+                        currentDeletingFile = nil
+                        deleteAckReceived = false
+                        deleteCommandSentAt = nil
+                        deletePushCount = nil
+                        remaining.append(contentsOf: files[idx...])
+                        return (deletedCount, remaining, latestCount)
+                    }
                     countAfter = await queryFileCountAndWait(
                         reason: "revérif suppression \(fileName)",
                         timeoutNanoseconds: 2_500_000_000
@@ -856,7 +1309,8 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     if c < countBefore {
                         deletedCount += 1
                         consecutiveNoDecrement = 0
-                        appendLog("Suppression vérifiée (1,4) : \(fileName) (\(countBefore)->\(c)) actifs=[\(activeSummary)]")
+                        let sourceTag = verifiedByPush ? "push (1,4)" : "(1,4)"
+                        appendLog("Suppression vérifiée \(sourceTag) : \(fileName) (\(countBefore)->\(c)) actifs=[\(activeSummary)]")
                     } else {
                         consecutiveNoDecrement += 1
                         remaining.append(fileName)
@@ -870,6 +1324,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 currentDeletingFile = nil
                 deleteAckReceived = false
                 deleteCommandSentAt = nil
+                deletePushCount = nil
                 if inWifiSyncMode && consecutiveNoDecrement >= 2 {
                     appendLog("Purge in-sync sans décrémentation sur 2 fichiers -> bascule après arrêt Wi-Fi (4,2)")
                     if idx + 1 < files.count {
@@ -877,12 +1332,15 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     }
                     return (deletedCount, remaining, latestCount)
                 }
-                try? await Task.sleep(nanoseconds: inWifiSyncMode ? 350_000_000 : 600_000_000)
+                if idx + 1 < files.count {
+                    try? await Task.sleep(nanoseconds: inWifiSyncMode ? 300_000_000 : 600_000_000)
+                }
             case .error(let code):
                 appendLog("Échec ACK suppression (\(fileName)) code=\(code) [\(modeLabel)]")
                 currentDeletingFile = nil
                 deleteAckReceived = false
                 deleteCommandSentAt = nil
+                deletePushCount = nil
                 remaining.append(fileName)
                 consecutiveNoDecrement += 1
                 if inWifiSyncMode && deletedCount == 0 {
@@ -892,12 +1350,15 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     }
                     return (deletedCount, remaining, latestCount)
                 }
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                if idx + 1 < files.count {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
             case .timeout:
                 appendLog("Timeout ACK suppression (\(fileName)) [\(modeLabel)]")
                 currentDeletingFile = nil
                 deleteAckReceived = false
                 deleteCommandSentAt = nil
+                deletePushCount = nil
                 remaining.append(fileName)
                 consecutiveNoDecrement += 1
                 if inWifiSyncMode && consecutiveNoDecrement >= 2 {
@@ -907,12 +1368,15 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     }
                     return (deletedCount, remaining, latestCount)
                 }
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                if idx + 1 < files.count {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
             case .disconnected:
                 appendLog("Suppression interrompue : déconnexion BLE")
                 currentDeletingFile = nil
                 deleteAckReceived = false
                 deleteCommandSentAt = nil
+                deletePushCount = nil
                 remaining.append(contentsOf: files[idx...])
                 return (deletedCount, remaining, latestCount)
             }
@@ -1147,6 +1611,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         lastBatteryUpdate = Date()
         batteryFallbackTask?.cancel()
         batteryFallbackTask = nil
+        resolveBatteryWaiter(batteryLevel)
         if let level = batteryLevel {
             evaluateLowBatteryAlert(level: level)
         }
@@ -1224,6 +1689,14 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 resolveFileCountWaiter(picCount)
                 return
             }
+            if isPurgingFiles && currentDeletingFile != nil {
+                self.deletePushCount = picCount
+                appendLog("FileCount push pendant purge : \(previousCount)->\(picCount)")
+                if deletePushWaiter != nil {
+                    resolveDeletePushWaiter(picCount)
+                }
+                return
+            }
             if !hasInitialCount {
                 hasInitialCount = true
                 appendLog("Compteur initial Photos HD = \(picCount)")
@@ -1246,7 +1719,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     if isGlassesBusy {
                         appendLog("FileCount \(previousCount)->\(picCount) pendant activité -> attente RunningStatus=idle")
                     } else {
-                        scheduleWifiTransfer(afterNanoseconds: 800_000_000, reason: "FileCount idle")
+                        scheduleWifiTransfer(afterNanoseconds: 300_000_000, reason: "FileCount idle")
                     }
                 }
             } else if picCount < previousCount {
@@ -1279,7 +1752,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             } else {
                 if awaitingCaptureCompletion && (sawCaptureActivity || sawFileCountIncrement) && !wifiTransferRequested && !isProcessing && !isPurgingFiles {
                     if sawFileCountIncrement {
-                        scheduleWifiTransfer(afterNanoseconds: 600_000_000, reason: "idle après FileCount")
+                        scheduleWifiTransfer(afterNanoseconds: 200_000_000, reason: "idle après FileCount")
                     } else if wasBusy {
                         verifyCaptureResultAndProceed(reason: "idle après capture")
                     }
@@ -1335,10 +1808,11 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             if let baseUrl = parseProtobufString(payload, fieldNumber: 1) {
                 let normalizedBase = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
                 let isPurgeOnly = self.purgeOnlyMode
-                appendLog("URL FileUrlBase: \(normalizedBase) [\(appStateLabel()), \(isPurgeOnly ? "purge" : "transfert")]")
+                let mode = self.activeCaptureMode
+                appendLog("URL FileUrlBase: \(normalizedBase) [\(appStateLabel()), \(isPurgeOnly ? "purge" : "transfert"), mode=\(mode.rawValue)]")
                 activeSessionTask?.cancel()
                 activeSessionTask = Task {
-                    await self.handleGlassesWifiSession(baseUrl: normalizedBase, purgeOnly: isPurgeOnly)
+                    await self.handleGlassesWifiSession(baseUrl: normalizedBase, purgeOnly: isPurgeOnly, mode: mode)
                 }
             } else {
                 appendLog("URL Base illisible (4,4)")
@@ -1407,13 +1881,16 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 if !isRetryableNetworkError(error) || Date() >= deadline {
                     throw error
                 }
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }
 
-    private func handleGlassesWifiSession(baseUrl: String, purgeOnly: Bool) async {
+    private func handleGlassesWifiSession(baseUrl: String, purgeOnly: Bool, mode: ObservationMode) async {
         guard !isProcessing else { return }
+        let sessionID = UUID()
+        currentSessionID = sessionID
+        let glassesHost = URL(string: baseUrl)?.host
         wifiTimeoutTask?.cancel()
         wifiTimeoutTask = nil
         wifiDeadline = nil
@@ -1421,11 +1898,17 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         isProcessing = true
         isPurgingFiles = true
         var pendingCaptureToTrigger = false
+        let modeForNextCapture = pendingObservationMode
+        var compressTask: Task<Data?, Never>? = nil
         defer {
-            self.isPurgingFiles = false
-            self.isProcessing = false
-            self.activeSessionTask = nil
-            if pendingCaptureToTrigger {
+            compressTask?.cancel()
+            if self.currentSessionID == sessionID {
+                self.isPurgingFiles = false
+                self.isProcessing = false
+                self.activeSessionTask = nil
+                self.currentSessionID = nil
+            }
+            if pendingCaptureToTrigger && !Task.isCancelled {
                 self.pendingCaptureTask?.cancel()
                 self.pendingCaptureTask = Task { @MainActor in
                     defer {
@@ -1461,8 +1944,8 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                         SpeechManager.shared.speak(msg)
                         return
                     }
-                    SpeechManager.shared.speak("Mémoire vidée. Prise de photo.")
-                    self.sendTakePhotoCommand(peripheral: peripheral, writeChar: writeChar)
+                    SpeechManager.shared.speak("Mémoire vidée.")
+                    self.sendTakePhotoCommand(peripheral: peripheral, writeChar: writeChar, mode: modeForNextCapture)
                 }
             }
         }
@@ -1478,7 +1961,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                 url: configURL,
                 label: "media.config",
                 maxDuration: 25,
-                initialDelayNanoseconds: 800_000_000
+                initialDelayNanoseconds: 200_000_000
             )
             appendLog("HTTP media.config = \(configStatus) (\(configData.count)o)")
             guard (200...299).contains(configStatus) else {
@@ -1502,8 +1985,8 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             let jpgFiles = files.filter { $0.lowercased().hasSuffix(".jpg") || $0.lowercased().hasSuffix(".jpeg") }
             appendLog("media.config: \(jpgFiles.count) photo(s) / \(files.count) entrée(s) : \(preview)")
 
-            var downloadedImage: UIImage? = nil
             var targetFile: String? = nil
+            var hasDownloadedPhoto = false
             let photoNumberForSpeech = photosHDCount
 
             if !purgeOnly {
@@ -1520,17 +2003,23 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                     initialDelayNanoseconds: 0
                 )
                 appendLog("HTTP photo \(chosenFile) = \(fileStatus) (\(imageData.count)o)")
-                guard (200...299).contains(fileStatus), let image = UIImage(data: imageData) else {
+                guard (200...299).contains(fileStatus), UIImage(data: imageData) != nil else {
                     disableGlassesWifi()
                     SpeechManager.shared.speak("Fichier image illisible.")
                     return
                 }
                 targetFile = chosenFile
-                downloadedImage = image
+                hasDownloadedPhoto = true
+                lastCapturedImageData = imageData
+                compressTask = Task.detached(priority: .userInitiated) {
+                    resizeAndCompressData(imageData, maxDimension: mode.maxDimension, quality: mode.jpegQuality)
+                }
             } else if jpgFiles.isEmpty {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
                 disableGlassesWifi()
                 try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
                 let finalCount = await queryFileCountAndWait(reason: "vérification media.config vide", timeoutNanoseconds: 2_500_000_000) ?? photosHDCount
                 photosHDCount = finalCount
                 let shouldObserve = pendingObservationAfterPurge
@@ -1556,26 +2045,35 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             hasAnnouncedDeleteError = false
             appendLog("Purge planifiée avant (4,2) : \(filesToDelete.count) photo(s)" + (targetFile.map { " (cible prioritaire : \($0))" } ?? " (purge pré-capture)"))
 
-            // Passe 1 : suppressions (4,3) pendant que le mode synchro Wi-Fi est encore actif
-            let pass1 = await runDeletePass(files: filesToDelete, inWifiSyncMode: true)
+            let knownInitialCount = hasInitialCount ? photosHDCount : nil
+            let pass1 = await runDeletePass(files: filesToDelete, inWifiSyncMode: true, knownInitialCount: knownInitialCount)
             pendingDeleteQueue = pass1.remaining
+            guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
 
-            // Délai de 500ms avant sortie du mode synchro (4,2) et restauration du Wi-Fi domestique
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
             disableGlassesWifi()
 
             var latestCount = pass1.latestCount ?? photosHDCount
             if !pass1.remaining.isEmpty && latestCount > 0 && glassesPeripheral?.state == .connected {
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 await waitForIdle(maxNanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
                 let pass2 = await runDeletePass(files: pass1.remaining, inWifiSyncMode: false)
                 pendingDeleteQueue = pass2.remaining
                 latestCount = pass2.latestCount ?? latestCount
             }
 
-            let finalCount = await queryFileCountAndWait(reason: "bilan final purge", timeoutNanoseconds: 2_500_000_000) ?? latestCount
-            photosHDCount = finalCount
-            appendLog("Bilan purge : reste compteur=\(finalCount), non confirmés=\(pendingDeleteQueue.count)")
+            let finalCount: Int
+            if pendingDeleteQueue.isEmpty && latestCount == 0 {
+                finalCount = 0
+                photosHDCount = 0
+                appendLog("Bilan purge : reste compteur=0, non confirmés=0")
+            } else {
+                finalCount = await queryFileCountAndWait(reason: "bilan final purge", timeoutNanoseconds: 2_500_000_000) ?? latestCount
+                photosHDCount = finalCount
+                appendLog("Bilan purge : reste compteur=\(finalCount), non confirmés=\(pendingDeleteQueue.count)")
+            }
 
             if finalCount > 0 && !hasAnnouncedDeleteError {
                 hasAnnouncedDeleteError = true
@@ -1601,15 +2099,29 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
 
             isPurgingFiles = false
-            if let image = downloadedImage {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                _ = await analyzeImageWithXVisionAPI(image, photoNumber: photoNumberForSpeech)
+            if hasDownloadedPhoto, let activeCompressTask = compressTask {
+                let countMessage = mode.analysisAnnouncement(photoNumber: photoNumberForSpeech)
+                lastDescription = countMessage
+                SpeechManager.shared.speak(countMessage)
+                guard let jpegData = await activeCompressTask.value else {
+                    guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
+                    SpeechManager.shared.speak("Erreur de préparation de l'image.")
+                    return
+                }
+                guard !Task.isCancelled, self.currentSessionID == sessionID else { return }
+                _ = await analyzeCompressedImage(
+                    jpegData: jpegData,
+                    mode: mode,
+                    avoidingGateway: glassesHost
+                )
             }
         } catch is CancellationError {
+            guard self.currentSessionID == sessionID else { return }
             pendingObservationAfterPurge = false
-            appendLog("Transfert Wi-Fi annulé (déconnexion)")
+            appendLog("Transfert Wi-Fi annulé")
             disableGlassesWifi()
         } catch {
+            guard self.currentSessionID == sessionID else { return }
             pendingObservationAfterPurge = false
             let nsError = error as NSError
             appendLog("ERR transfert Wi-Fi final (\(nsError.code)): \(nsError.localizedDescription)")
@@ -1699,22 +2211,27 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         return nil
     }
 
-    private func analyzeImageWithXVisionAPI(_ image: UIImage, photoNumber: Int) async -> Bool {
-        let countMessage = photoNumber > 0
-            ? "Analyse de la photo HD numéro \(photoNumber) en cours."
-            : "Analyse de la photo HD en cours."
-        lastDescription = countMessage
-        SpeechManager.shared.speak(countMessage)
-        guard let jpegData = resizeAndCompress(image: image, maxDimension: 1280, quality: 0.78) else {
-            SpeechManager.shared.speak("Erreur de préparation de l'image.")
-            return false
+    private func analyzeCompressedImage(jpegData: Data, mode: ObservationMode, avoidingGateway: String?) async -> Bool {
+        if let gw = avoidingGateway, !gw.isEmpty {
+            let route = await waitForInternetRoute(avoidingGateway: gw, maxDuration: 10)
+            guard !Task.isCancelled else { return false }
+            let elapsedStr = String(format: "%.2f", route.elapsed)
+            if route.ready {
+                appendLog("Réseau internet prêt (\(elapsedStr)s, \(route.interfaceLabel))")
+            } else {
+                appendLog("Attente réseau internet expirée (\(elapsedStr)s, \(route.interfaceLabel))")
+            }
         }
         do {
-            let result = try await sendToXVisionAPIWithRetry(jpegData: jpegData, mode: "standard")
+            let result = try await sendToXVisionAPIWithRetry(jpegData: jpegData, mode: mode.rawValue)
+            guard !Task.isCancelled else { return false }
             self.lastDescription = result.text
             SpeechManager.shared.speak(result.text)
             return result.success
+        } catch is CancellationError {
+            return false
         } catch {
+            guard !Task.isCancelled else { return false }
             let errMsg = "Erreur de connexion au serveur xVision."
             self.lastDescription = errMsg
             SpeechManager.shared.speak(errMsg)
@@ -1726,17 +2243,19 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let deadline = Date().addingTimeInterval(30)
         var attempt = 0
         while true {
+            guard !Task.isCancelled else { throw CancellationError() }
             attempt += 1
             do {
                 return try await sendToXVisionAPI(jpegData: jpegData, mode: mode)
             } catch {
+                guard !Task.isCancelled else { throw CancellationError() }
                 let nsError = error as NSError
                 let underlying = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError).map { " sub=\($0.domain):\($0.code)" } ?? ""
                 appendLog("API essai \(attempt) ERR \(nsError.code)\(underlying) [\(appStateLabel())] : \(nsError.localizedDescription)")
                 if !isRetryableNetworkError(error) || Date() >= deadline {
                     throw error
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 800_000_000)
             }
         }
     }
@@ -1772,8 +2291,11 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
+        let apiStart = Date()
         let (data, response) = try await session.data(for: request)
+        let elapsed = Date().timeIntervalSince(apiStart)
         let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        appendLog("API HTTP \(httpCode) mode=\(mode) jpeg=\(jpegData.count)o (\(String(format: "%.2f", elapsed))s)")
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let description = json["description"] as? String {
                 return (description, httpCode == 200)
@@ -1783,17 +2305,6 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             }
         }
         return ("Réponse invalide du serveur (HTTP \(httpCode)).", false)
-    }
-
-    private func resizeAndCompress(image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
-        let size = image.size
-        let ratio = min(maxDimension / max(size.width, size.height), 1.0)
-        let targetSize = CGSize(width: size.width * ratio, height: size.height * ratio)
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-        return resized.jpegData(compressionQuality: quality)
     }
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -1834,6 +2345,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         Task { @MainActor in
             self.connectionStatus = "Lunettes connectées : \(peripheral.name ?? "BV300")"
             self.appendLog("Connecté: \(peripheral.name ?? "BV300")")
+            self.currentSessionID = nil
             self.activeSessionTask?.cancel()
             self.activeSessionTask = nil
             self.pendingCaptureTask?.cancel()
@@ -1867,6 +2379,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let errText = error?.localizedDescription
         Task { @MainActor in
+            self.currentSessionID = nil
             self.activeSessionTask?.cancel()
             self.activeSessionTask = nil
             self.pendingCaptureTask?.cancel()
@@ -1880,6 +2393,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.resetBatteryState()
             self.resetDeleteState(logIfCancelled: true)
             self.resetTxState()
+            self.isProcessing = false
             self.appendLog("Déconnecté" + (errText.map { ": \($0)" } ?? ""))
             self.connectionStatus = "Lunettes déconnectées. Reconnexion..."
             self.writeCharacteristic = nil
@@ -2011,8 +2525,80 @@ struct ObserverAvecXVisionIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        XVisionCoordinator.shared.triggerAutomaticObservation()
+        XVisionCoordinator.shared.triggerAutomaticObservation(mode: .standard)
         return .result()
+    }
+}
+
+struct LireAvecXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Lire avec xVision"
+    static var description = IntentDescription("Prend une photo haute résolution et lit le texte avec xVision.")
+    static var openAppWhenRun: Bool = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        XVisionCoordinator.shared.triggerAutomaticObservation(mode: .ocr)
+        return .result()
+    }
+}
+
+struct RelireTexteXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Relire le texte avec xVision"
+    static var description = IntentDescription("Relance une lecture de texte précise sur la dernière photo capturée.")
+    static var openAppWhenRun: Bool = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        XVisionCoordinator.shared.reanalyzeLastPhoto(mode: .ocr)
+        return .result()
+    }
+}
+
+struct DetaillerXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Détailler avec xVision"
+    static var description = IntentDescription("Demande une description plus détaillée de la dernière photo capturée.")
+    static var openAppWhenRun: Bool = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        XVisionCoordinator.shared.reanalyzeLastPhoto(mode: .detail)
+        return .result()
+    }
+}
+
+struct BatterieXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Batterie avec xVision"
+    static var description = IntentDescription("Annonce le niveau d'autonomie des lunettes BV300.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let message = await XVisionCoordinator.shared.batteryStatusMessage()
+        return .result(dialog: IntentDialog(stringLiteral: message))
+    }
+}
+
+struct RepeterXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Répéter avec xVision"
+    static var description = IntentDescription("Relit la dernière description ou le dernier message de xVision.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let message = XVisionCoordinator.shared.lastDescription
+        return .result(dialog: IntentDialog(stringLiteral: message))
+    }
+}
+
+struct AnnulerXVisionIntent: AppIntent {
+    static var title: LocalizedStringResource = "Annuler avec xVision"
+    static var description = IntentDescription("Annule la capture, le transfert Wi-Fi ou l'analyse en cours.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let message = XVisionCoordinator.shared.cancelCurrentOperation()
+        return .result(dialog: IntentDialog(stringLiteral: message))
     }
 }
 
@@ -2027,6 +2613,57 @@ struct XVisionShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Observer",
             systemImageName: "eye.fill"
+        )
+        AppShortcut(
+            intent: LireAvecXVisionIntent(),
+            phrases: [
+                "Lire avec \(.applicationName)",
+                "Lire le texte avec \(.applicationName)"
+            ],
+            shortTitle: "Lire le texte",
+            systemImageName: "doc.text.viewfinder"
+        )
+        AppShortcut(
+            intent: RelireTexteXVisionIntent(),
+            phrases: [
+                "Relire le texte avec \(.applicationName)"
+            ],
+            shortTitle: "Relire le texte",
+            systemImageName: "text.magnifyingglass"
+        )
+        AppShortcut(
+            intent: DetaillerXVisionIntent(),
+            phrases: [
+                "Détailler avec \(.applicationName)",
+                "Plus de détails avec \(.applicationName)"
+            ],
+            shortTitle: "Détailler",
+            systemImageName: "plus.magnifyingglass"
+        )
+        AppShortcut(
+            intent: BatterieXVisionIntent(),
+            phrases: [
+                "Batterie avec \(.applicationName)",
+                "Autonomie avec \(.applicationName)"
+            ],
+            shortTitle: "Batterie",
+            systemImageName: "battery.75"
+        )
+        AppShortcut(
+            intent: RepeterXVisionIntent(),
+            phrases: [
+                "Répéter avec \(.applicationName)"
+            ],
+            shortTitle: "Répéter",
+            systemImageName: "repeat"
+        )
+        AppShortcut(
+            intent: AnnulerXVisionIntent(),
+            phrases: [
+                "Annuler avec \(.applicationName)"
+            ],
+            shortTitle: "Annuler",
+            systemImageName: "xmark.circle.fill"
         )
     }
 }
