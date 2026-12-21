@@ -220,6 +220,7 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
     private var wifiScheduleTask: Task<Void, Never>?
     private var wifiTimeoutTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
+    private var pendingCaptureTask: Task<Void, Never>?
 
     private var txQueue: [(data: Data, peripheral: CBPeripheral, characteristic: CBCharacteristic)] = []
     private var currentTxChunks: [Data] = []
@@ -553,9 +554,14 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             SpeechManager.shared.speak("Une opération est déjà en cours.")
             return
         }
-        if awaitingCaptureCompletion || wifiTransferRequested {
+        if awaitingCaptureCompletion || wifiTransferRequested || pendingCaptureTask != nil {
             appendLog("OBS ignorée : observation ou transfert Wi-Fi déjà en cours")
             SpeechManager.shared.speak("Une observation est déjà en cours.")
+            return
+        }
+        if isGlassesBusy {
+            appendLog("OBS ignorée : lunettes occupées")
+            SpeechManager.shared.speak("Les lunettes sont occupées, réessayez dans un instant.")
             return
         }
         guard glassesPeripheral?.state == .connected,
@@ -1420,8 +1426,27 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.isProcessing = false
             self.activeSessionTask = nil
             if pendingCaptureToTrigger {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self.pendingCaptureTask?.cancel()
+                self.pendingCaptureTask = Task { @MainActor in
+                    defer {
+                        if !Task.isCancelled {
+                            self.pendingCaptureTask = nil
+                        }
+                    }
+                    if self.isGlassesBusy {
+                        self.appendLog("Prise de photo post-purge différée : attente RunningStatus=idle")
+                        await self.waitForIdle(maxNanoseconds: 10_000_000_000)
+                    }
+                    guard !Task.isCancelled else { return }
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard !Task.isCancelled else { return }
+                    if self.isGlassesBusy {
+                        self.appendLog("Prise de photo post-purge : lunettes encore occupées, nouvelle attente")
+                        await self.waitForIdle(maxNanoseconds: 5_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        guard !Task.isCancelled else { return }
+                    }
                     guard !self.isProcessing,
                           !self.isPurgingFiles,
                           !self.wifiTransferRequested,
@@ -1429,6 +1454,13 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
                           let peripheral = self.glassesPeripheral,
                           peripheral.state == .connected,
                           let writeChar = self.writeCharacteristic else { return }
+                    guard !self.isGlassesBusy else {
+                        let msg = "Les lunettes sont encore occupées après la suppression. Réessayez."
+                        self.appendLog("OBS post-purge annulée : lunettes toujours busy")
+                        self.lastDescription = msg
+                        SpeechManager.shared.speak(msg)
+                        return
+                    }
                     SpeechManager.shared.speak("Mémoire vidée. Prise de photo.")
                     self.sendTakePhotoCommand(peripheral: peripheral, writeChar: writeChar)
                 }
@@ -1804,6 +1836,8 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
             self.appendLog("Connecté: \(peripheral.name ?? "BV300")")
             self.activeSessionTask?.cancel()
             self.activeSessionTask = nil
+            self.pendingCaptureTask?.cancel()
+            self.pendingCaptureTask = nil
             self.hasInitialCount = false
             self.fe10IsNotifying = false
             self.initialQuerySent = false
@@ -1835,6 +1869,8 @@ final class XVisionCoordinator: NSObject, ObservableObject, CBCentralManagerDele
         Task { @MainActor in
             self.activeSessionTask?.cancel()
             self.activeSessionTask = nil
+            self.pendingCaptureTask?.cancel()
+            self.pendingCaptureTask = nil
             self.cancelCaptureTasks()
             self.wifiTimeoutTask?.cancel()
             self.wifiTimeoutTask = nil
